@@ -206,7 +206,9 @@ pub const TelegramBot = struct {
         const bot_cmd = chatlog.parseBotCommand(raw_text, self.bot_username);
         const is_directed_cmd = (bot_cmd != null);
 
-        const directed = !is_group or !self.config.mention_only or is_mention or is_reply or is_ephemeral or
+        // When `mention_only = true` in a group, wake ONLY on explicit `@mention`,
+        // authorized ephemeral commands, or explicit `/cmd@bot` — never on plain replies to the bot.
+        const directed = !is_group or !self.config.mention_only or is_mention or is_ephemeral or
             (is_directed_cmd and std.mem.indexOfScalar(u8, raw_text, '@') != null);
 
         const can_reply = self.config.reply_from.len == 0 or
@@ -1418,8 +1420,8 @@ test "TelegramBot processUpdate filters allow_chats, allow_from, mention_only, r
     try std.testing.expectEqualStrings("ask", rec_eph.msg.ephemeral_cmd);
     try std.testing.expectEqualStrings("what did I miss?", rec_eph.msg.text);
 
-    // 6. Reply to bot in group + voice attachment
-    const reply_upd: api.ParsedUpdate = .{
+    // 6. Plain reply to bot in mention_only group (without @mention) -> logged only, NOT dispatched
+    const plain_reply_upd: api.ParsedUpdate = .{
         .update_id = 6,
         .message = .{
             .message_id = 6,
@@ -1427,19 +1429,35 @@ test "TelegramBot processUpdate filters allow_chats, allow_from, mention_only, r
             .chat = .{ .id = -100100, .chat_type = "supergroup" },
             .from = .{ .id = 1001, .first_name = "Admin" },
             .reply_to_message = .{ .message_id = 4, .from_id = 999, .from_is_bot = true, .from_username = "mybot" },
+            .text = "just replying without mention",
+        },
+    };
+    try std.testing.expect((try bot.processUpdate(plain_reply_upd, now_unix, false)) == null);
+
+    // 6b. Reply to bot WITH explicit @mention + voice attachment -> dispatched
+    const reply_upd: api.ParsedUpdate = .{
+        .update_id = 7,
+        .message = .{
+            .message_id = 7,
+            .date = now_unix,
+            .chat = .{ .id = -100100, .chat_type = "supergroup" },
+            .from = .{ .id = 1001, .first_name = "Admin" },
+            .caption = "@mybot check voice",
+            .reply_to_message = .{ .message_id = 4, .from_id = 999, .from_is_bot = true, .from_username = "mybot" },
             .voice = .{ .file_id = "VOICE_99", .mime_type = "audio/ogg", .duration_sec = 7 },
         },
     };
     var rec_reply = (try bot.processUpdate(reply_upd, now_unix, false)).?;
     defer rec_reply.deinit();
     try std.testing.expect(rec_reply.msg.is_reply_to_bot);
+    try std.testing.expect(rec_reply.msg.is_mention);
     try std.testing.expectEqual(@as(usize, 1), rec_reply.msg.attachments.len);
     try std.testing.expectEqual(types.AttachmentKind.voice, rec_reply.msg.attachments[0].kind);
     try std.testing.expectEqual(@as(u32, 7), rec_reply.msg.attachments[0].duration_sec);
 
     // 7. Callback query from allowed user
     const cbq_upd: api.ParsedUpdate = .{
-        .update_id = 7,
+        .update_id = 8,
         .callback_query = .{
             .id = "cbq_77",
             .from = .{ .id = 1001, .first_name = "Admin", .username = "admin" },
