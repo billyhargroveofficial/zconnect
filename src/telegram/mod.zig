@@ -401,10 +401,14 @@ pub const TelegramBot = struct {
 
         var backoff_sec: i64 = 1;
         while (self.running.load(.acquire)) {
-            var res = self.client.getUpdates(self.offset, 30) catch {
+            var res = self.client.getUpdates(self.offset, 25) catch |err| {
                 if (!self.running.load(.acquire)) break;
+                std.log.warn(
+                    "telegram [@{s}] getUpdates error: {s} (retry in {d}s)",
+                    .{ self.bot_username, @errorName(err), backoff_sec },
+                );
                 self.io.sleep(Io.Duration.fromSeconds(backoff_sec), .awake) catch {};
-                backoff_sec = @min(backoff_sec * 2, 30);
+                backoff_sec = @min(backoff_sec * 2, 5);
                 continue;
             };
             defer res.deinit();

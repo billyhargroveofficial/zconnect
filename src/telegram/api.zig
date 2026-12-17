@@ -1,6 +1,25 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+
+/// Apply kernel-level read/write timeouts (and TCP_USER_TIMEOUT on Linux) to a socket so
+/// half-open VPN/TUN connections can never wedge a long-polling or API thread indefinitely.
+fn setSocketTimeouts(fd: std.posix.fd_t, recv_sec: u32, send_sec: u32, is_tcp: bool) void {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    const rcv_tv = std.posix.timeval{ .sec = @intCast(recv_sec), .usec = 0 };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv)) catch {};
+    const snd_tv = std.posix.timeval{ .sec = @intCast(send_sec), .usec = 0 };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
+    if (is_tcp) {
+        const one: c_int = 1;
+        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.KEEPALIVE, std.mem.asBytes(&one)) catch {};
+        if (builtin.os.tag == .linux) {
+            const user_timeout_ms: u32 = 20_000;
+            std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, std.os.linux.TCP.USER_TIMEOUT, std.mem.asBytes(&user_timeout_ms)) catch {};
+        }
+    }
+}
 
 pub const default_api_base = "https://api.telegram.org";
 
@@ -1134,10 +1153,12 @@ fn udsHttpRequest(
     content_type: ?[]const u8,
     payload: []const u8,
     max_resp_bytes: usize,
+    recv_timeout_sec: u32,
 ) !UdsHttpResponse {
     const addr = try Io.net.UnixAddress.init(sock_path);
     const stream = try addr.connect(io);
     defer stream.close(io);
+    setSocketTimeouts(stream.socket.handle, recv_timeout_sec, 15, false);
 
     var write_buf: [4096]u8 = undefined;
     var s_writer = stream.writer(io, &write_buf);
@@ -1278,6 +1299,64 @@ pub const Client = struct {
         return std.fmt.allocPrint(self.allocator, "{s}/file/bot{s}/{s}", .{ self.api_base, self.token, clean_path });
     }
 
+    fn fetchWithTimeout(
+        self: *Client,
+        http_method: std.http.Method,
+        url: []const u8,
+        content_type: ?[]const u8,
+        payload: ?[]const u8,
+        recv_sec: u32,
+        send_sec: u32,
+        response_writer: *Io.Writer,
+    ) !std.http.Status {
+        const uri = try std.Uri.parse(url);
+        var req = try self.http_client.request(http_method, uri, .{
+            .keep_alive = false,
+            .headers = .{
+                .content_type = if (content_type) |ct| .{ .override = ct } else .default,
+            },
+        });
+        defer req.deinit();
+
+        if (req.connection) |conn| {
+            setSocketTimeouts(conn.stream_reader.stream.socket.handle, recv_sec, send_sec, true);
+        }
+
+        if (payload) |body_bytes| {
+            req.transfer_encoding = .{ .content_length = body_bytes.len };
+            var body = try req.sendBodyUnflushed(&.{});
+            try body.writer.writeAll(body_bytes);
+            try body.end();
+            try req.connection.?.flush();
+        } else {
+            try req.sendBodiless();
+        }
+
+        const redirect_buf = try self.allocator.alloc(u8, 8 * 1024);
+        defer self.allocator.free(redirect_buf);
+
+        var response = try req.receiveHead(redirect_buf);
+
+        const decompress_buf: []u8 = switch (response.head.content_encoding) {
+            .identity => &.{},
+            .zstd => try self.allocator.alloc(u8, std.compress.zstd.default_window_len),
+            .deflate, .gzip => try self.allocator.alloc(u8, std.compress.flate.max_window_len),
+            .compress => return error.UnsupportedCompressionMethod,
+        };
+        defer if (decompress_buf.len > 0) self.allocator.free(decompress_buf);
+
+        var transfer_buf: [64]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        const reader = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
+
+        _ = reader.streamRemaining(response_writer) catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr().?,
+            else => |e| return e,
+        };
+
+        return response.head.status;
+    }
+
     /// Execute an HTTP POST with automatic retry on HTTP 429 (`retry_after`) and transient 5xx / network errors.
     fn postWithRetry(
         self: *Client,
@@ -1290,35 +1369,39 @@ pub const Client = struct {
         const url = try self.buildEndpointUrl(method);
         defer self.allocator.free(url);
 
+        const is_get_updates = std.mem.eql(u8, method, "getUpdates");
+        const recv_sec: u32 = if (is_get_updates) 40 else 25;
+        const max_attempts: u8 = if (is_get_updates) 0 else self.max_retries;
+
         var attempt: u8 = 0;
         while (true) {
             var response_buf: Io.Writer.Allocating = .init(self.allocator);
             errdefer response_buf.deinit();
 
-            const fetch_res = self.http_client.fetch(.{
-                .location = .{ .url = url },
-                .method = .POST,
-                .payload = payload,
-                .headers = .{
-                    .content_type = .{ .override = content_type },
-                },
-                .response_writer = &response_buf.writer,
-            });
+            const fetch_res = self.fetchWithTimeout(
+                .POST,
+                url,
+                content_type,
+                payload,
+                recv_sec,
+                15,
+                &response_buf.writer,
+            );
 
-            if (fetch_res) |res| {
+            if (fetch_res) |status| {
                 const body = try response_buf.toOwnedSlice();
-                const status_code: u16 = @intFromEnum(res.status);
+                const status_code: u16 = @intFromEnum(status);
 
                 if (status_code == 429) {
                     const retry_sec = parseRetryAfter(self.allocator, body) orelse (@as(u32, 1) << @min(attempt, 4));
                     self.allocator.free(body);
-                    if (attempt >= self.max_retries) return ApiError.TelegramRateLimited;
+                    if (attempt >= max_attempts) return ApiError.TelegramRateLimited;
                     attempt += 1;
                     self.io.sleep(Io.Duration.fromSeconds(@intCast(retry_sec)), .awake) catch {};
                     continue;
                 }
 
-                if (status_code >= 500 and status_code < 600 and attempt < self.max_retries) {
+                if (status_code >= 500 and status_code < 600 and attempt < max_attempts) {
                     self.allocator.free(body);
                     const wait_sec: i64 = @as(i64, 1) << @min(attempt, 4);
                     attempt += 1;
@@ -1329,7 +1412,7 @@ pub const Client = struct {
                 return body;
             } else |err| {
                 response_buf.deinit();
-                if (attempt >= self.max_retries) return err;
+                if (attempt >= max_attempts) return err;
                 const wait_sec: i64 = @as(i64, 1) << @min(attempt, 4);
                 attempt += 1;
                 self.io.sleep(Io.Duration.fromSeconds(wait_sec), .awake) catch {};
@@ -1367,6 +1450,7 @@ pub const Client = struct {
                 content_type,
                 payload,
                 16 * 1024 * 1024,
+                if (is_get_updates) 45 else 25,
             )) |resp| {
                 if (resp.status_code == 421) {
                     self.allocator.free(resp.body);
@@ -1871,6 +1955,7 @@ pub const Client = struct {
                 null,
                 "",
                 64 * 1024 * 1024,
+                60,
             )) |resp_val| {
                 var resp = resp_val;
                 defer resp.deinit(self.allocator);
@@ -1902,12 +1987,16 @@ pub const Client = struct {
         var response_buf: Io.Writer.Allocating = .init(self.allocator);
         defer response_buf.deinit();
 
-        const res = try self.http_client.fetch(.{
-            .location = .{ .url = url },
-            .method = .GET,
-            .response_writer = &response_buf.writer,
-        });
-        const status_code: u16 = @intFromEnum(res.status);
+        const status = try self.fetchWithTimeout(
+            .GET,
+            url,
+            null,
+            null,
+            60,
+            15,
+            &response_buf.writer,
+        );
+        const status_code: u16 = @intFromEnum(status);
         if (status_code < 200 or status_code >= 300) {
             return ApiError.TelegramNotFound;
         }

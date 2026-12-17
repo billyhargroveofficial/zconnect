@@ -1153,7 +1153,11 @@ pub const ProjectRuntime = struct {
             ) catch {};
         }
 
+        // Detach `state.active_turn` under `event_mutex` BEFORE reading `turn` buffers or
+        // running `DraftStream.finish()`, so the background agent reader thread can never
+        // concurrently mutate `turn.text_buf` / `turn.draft_stream` during final delivery.
         state.event_mutex.lockUncancelable(self.io);
+        state.active_turn = null;
         const final_text = std.mem.trim(u8, turn.text_buf.items, " \t\r\n");
         const err_text = std.mem.trim(u8, turn.error_buf.items, " \t\r\n");
         const usage = turn.last_usage;
