@@ -282,11 +282,15 @@ pub fn assemblePrompt(
     }
 
     // 3. Attachments: transcribe voice/audio/video_note, collect images & documents
+    var effective_speech = speech_cfg;
+    if (cfg.speech_model.len > 0) {
+        effective_speech.model = cfg.speech_model;
+    }
     for (msg.attachments) |att| {
         switch (att.kind) {
             .voice, .audio, .video_note => {
-                if (speech_cfg.enabled and att.path.len > 0) {
-                    if (speech.transcribeFile(allocator, io, speech_cfg, att.path)) |transcript| {
+                if (effective_speech.enabled and att.path.len > 0) {
+                    if (speech.transcribeFile(allocator, io, effective_speech, att.path)) |transcript| {
                         defer allocator.free(transcript);
                         const trimmed_tr = std.mem.trim(u8, transcript, " \t\r\n");
                         if (trimmed_tr.len > 0) {

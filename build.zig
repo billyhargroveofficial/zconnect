@@ -56,6 +56,21 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(ztranscribe_exe);
 
+    // 4. zgigaam — native Zig GigaAM v3 ONNX + Silero VAD runner (dlopen libonnxruntime.so, requires libc)
+    const gigaam_step = b.step("gigaam", "Build zgigaam (links libc for dlopen(libonnxruntime.so))");
+    const zgigaam_exe = b.addExecutable(.{
+        .name = "zgigaam",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/gigaam_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .link_libc = true,
+        }),
+    });
+    const install_gigaam = b.addInstallArtifact(zgigaam_exe, .{});
+    gigaam_step.dependOn(&install_gigaam.step);
+
     const test_step = b.step("test", "Run all unit tests");
     const lib_tests = b.addTest(.{ .root_module = zconnect_mod });
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
@@ -89,4 +104,13 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(transcribe_tests).step);
+
+    const gigaam_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/gigaam_main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(gigaam_tests).step);
 }

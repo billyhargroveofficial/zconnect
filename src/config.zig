@@ -76,6 +76,7 @@ pub fn freeConfig(allocator: std.mem.Allocator, cfg: *const types.Config) void {
 
         freeStr(allocator, proj.display.footer_style);
         freeStr(allocator, proj.display.footer_command);
+        freeStr(allocator, proj.speech_model);
 
         freeStr(allocator, proj.agent.cmd);
         freeStrSlice(allocator, proj.agent.args);
@@ -254,6 +255,7 @@ const ProjectBuilder = struct {
     tg_ignore_exempt: []const u8 = "",
     tg_reply_from: []const u8 = "",
     tg_receiver_socket: []const u8 = "",
+    speech_model: []const u8 = "",
 
     fn deinit(self: *ProjectBuilder, allocator: std.mem.Allocator) void {
         freeStr(allocator, self.name);
@@ -297,6 +299,7 @@ const ProjectBuilder = struct {
         freeStr(allocator, self.tg_ignore_exempt);
         freeStr(allocator, self.tg_reply_from);
         freeStr(allocator, self.tg_receiver_socket);
+        freeStr(allocator, self.speech_model);
     }
 
     fn getOrCreateRole(self: *ProjectBuilder, allocator: std.mem.Allocator, role_name: []const u8) !*RoleBuilder {
@@ -432,6 +435,7 @@ const ProjectBuilder = struct {
                 .tool_max_len = self.display_tool_max_len orelse global_display.tool_max_len orelse 0,
             },
             .auto_compress = self.auto_compress,
+            .speech_model = takeStr(&self.speech_model),
             .agent = .{
                 .kind = self.agent_kind,
                 .cmd = takeStr(&self.agent_cmd),
@@ -710,6 +714,15 @@ const ConfigBuilder = struct {
                 try setStringList(self.allocator, &proj.disabled_commands, val);
             } else if (std.mem.eql(u8, key, "keep_alive_sessions")) {
                 try setStringList(self.allocator, &proj.keep_alive_sessions, val);
+            } else if (std.mem.eql(u8, key, "speech_model")) {
+                if (asString(val)) |s| try replaceStr(self.allocator, &proj.speech_model, s);
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, sub[0], "speech")) {
+            if ((sub.len == 1 or (sub.len == 2 and std.mem.eql(u8, sub[1], "openai"))) and std.mem.eql(u8, key, "model")) {
+                if (asString(val)) |s| try replaceStr(self.allocator, &proj.speech_model, s);
             }
             return;
         }

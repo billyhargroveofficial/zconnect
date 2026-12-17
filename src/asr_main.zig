@@ -13,6 +13,9 @@ pub const Config = struct {
     vocab_file: []const u8 = "",
     gemini_model: []const u8 = "gemini-3.5-transcribe",
     gemini_max_sec: u32 = 180,
+    gigaam_bin: []const u8 = "",
+    models_dir: []const u8 = "",
+    ort_lib: []const u8 = "",
     gigaam_worker: []const u8 = "scripts/gigaam-oneshot.py",
     gigaam_python: []const u8 = "python3",
     state_dir: []const u8 = "/tmp",
@@ -66,6 +69,18 @@ pub const Config = struct {
         if (env.get("ASR_GEMINI_MAX_SEC")) |v| {
             const trimmed = std.mem.trim(u8, v, " \t\r\n");
             if (trimmed.len > 0) cfg.gemini_max_sec = std.fmt.parseInt(u32, trimmed, 10) catch 180;
+        }
+        if (env.get("ASR_GIGAAM_BIN")) |v| {
+            const trimmed = std.mem.trim(u8, v, " \t\r\n");
+            if (trimmed.len > 0) cfg.gigaam_bin = try cfg.expandHome(allocator, home, trimmed);
+        }
+        if (env.get("ASR_MODELS_DIR")) |v| {
+            const trimmed = std.mem.trim(u8, v, " \t\r\n");
+            if (trimmed.len > 0) cfg.models_dir = try cfg.expandHome(allocator, home, trimmed);
+        }
+        if (env.get("ASR_ORT_LIB")) |v| {
+            const trimmed = std.mem.trim(u8, v, " \t\r\n");
+            if (trimmed.len > 0) cfg.ort_lib = try cfg.expandHome(allocator, home, trimmed);
         }
         if (env.get("ASR_GIGAAM_WORKER")) |v| {
             const trimmed = std.mem.trim(u8, v, " \t\r\n");
@@ -829,8 +844,28 @@ fn transcribeWithGigaam(
     });
     defer std.Io.Dir.cwd().deleteFile(ctx.io, paths.in_path) catch {};
 
+    var argv_list: std.ArrayList([]const u8) = .empty;
+    defer argv_list.deinit(allocator);
+
+    if (ctx.cfg.gigaam_bin.len > 0) {
+        try argv_list.append(allocator, ctx.cfg.gigaam_bin);
+        try argv_list.append(allocator, paths.in_path);
+        if (ctx.cfg.models_dir.len > 0) {
+            try argv_list.append(allocator, "--models-dir");
+            try argv_list.append(allocator, ctx.cfg.models_dir);
+        }
+        if (ctx.cfg.ort_lib.len > 0) {
+            try argv_list.append(allocator, "--ort-lib");
+            try argv_list.append(allocator, ctx.cfg.ort_lib);
+        }
+    } else {
+        try argv_list.append(allocator, ctx.cfg.gigaam_python);
+        try argv_list.append(allocator, ctx.cfg.gigaam_worker);
+        try argv_list.append(allocator, paths.in_path);
+    }
+
     const res = try std.process.run(allocator, ctx.io, .{
-        .argv = &.{ ctx.cfg.gigaam_python, ctx.cfg.gigaam_worker, paths.in_path },
+        .argv = argv_list.items,
         .stdout_limit = .limited(2 * 1024 * 1024),
         .stderr_limit = .limited(256 * 1024),
     });
@@ -865,10 +900,39 @@ fn respondJsonError(req: *std.http.Server.Request, allocator: std.mem.Allocator,
     }) catch {};
 }
 
+pub const BackendHint = enum {
+    auto,
+    gigaam,
+    gemini,
+};
+
+pub fn parseQueryBackend(raw_target: []const u8) BackendHint {
+    const q_idx = std.mem.indexOfScalar(u8, raw_target, '?') orelse return .auto;
+    var it = std.mem.splitScalar(u8, raw_target[q_idx + 1 ..], '&');
+    while (it.next()) |kv| {
+        const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(kv[0..eq], "backend")) continue;
+        const val = kv[eq + 1 ..];
+        if (std.ascii.startsWithIgnoreCase(val, "gigaam") or std.ascii.startsWithIgnoreCase(val, "local")) {
+            return .gigaam;
+        }
+        if (std.ascii.startsWithIgnoreCase(val, "gemini")) {
+            return .gemini;
+        }
+    }
+    return .auto;
+}
+
+pub fn isLocalGigaamModel(model: []const u8) bool {
+    const m = std.mem.trim(u8, model, " \t\r\n");
+    return std.ascii.startsWithIgnoreCase(m, "gigaam") or std.ascii.startsWithIgnoreCase(m, "local");
+}
+
 fn handleTranscription(
     ctx: *ServerContext,
     req: *std.http.Server.Request,
     content_type_opt: ?[]const u8,
+    backend_hint: BackendHint,
 ) void {
     const alloc = ctx.allocator;
     const content_type = content_type_opt orelse {
@@ -895,40 +959,66 @@ fn handleTranscription(
         return;
     };
 
-    const prepared = prepareAudio(ctx, alloc, fields.file_bytes, fields.filename) catch {
-        respondJsonError(req, alloc, .unprocessable_entity, "audio transcode failed");
-        return;
-    };
-    defer prepared.deinit(alloc);
-
-    const requested_model = if (fields.model.len > 0) fields.model else ctx.cfg.gemini_model;
-    const force_gigaam = std.mem.eql(u8, requested_model, "gigaam-local");
-    const over_max_sec = blk: {
-        if (ctx.cfg.gemini_max_sec == 0) break :blk false;
-        if (estimateOggOpusSeconds(prepared.bytes)) |sec| {
-            break :blk sec > ctx.cfg.gemini_max_sec;
-        }
-        break :blk false;
-    };
+    const prefer_gigaam = (backend_hint == .gigaam) or (backend_hint != .gemini and isLocalGigaamModel(fields.model));
+    const gemini_model = if (fields.model.len > 0 and std.ascii.startsWithIgnoreCase(fields.model, "gemini"))
+        fields.model
+    else
+        ctx.cfg.gemini_model;
 
     var text_owned: ?[]u8 = null;
     defer if (text_owned) |t| alloc.free(t);
 
-    if (!force_gigaam and !over_max_sec) {
-        text_owned = transcribeWithGemini(
-            ctx,
-            alloc,
-            requested_model,
-            prepared.bytes,
-            prepared.mime_type,
-        ) catch null;
-    }
-
-    if (text_owned == null) {
-        text_owned = transcribeWithGigaam(ctx, alloc, prepared.bytes, prepared.ext) catch {
-            respondJsonError(req, alloc, .bad_gateway, "transcription failed on primary and fallback");
+    if (prefer_gigaam) {
+        const ext = blk: {
+            const e = std.fs.path.extension(fields.filename);
+            if (e.len > 0 and e.len <= 8) break :blk e;
+            if (detectAudioMagic(fields.file_bytes)) |fmt| break :blk fmt.ext;
+            break :blk ".ogg";
+        };
+        text_owned = transcribeWithGigaam(ctx, alloc, fields.file_bytes, ext) catch null;
+        if (text_owned == null and backend_hint != .gigaam) {
+            if (prepareAudio(ctx, alloc, fields.file_bytes, fields.filename)) |prepared| {
+                defer prepared.deinit(alloc);
+                text_owned = transcribeWithGemini(ctx, alloc, gemini_model, prepared.bytes, prepared.mime_type) catch null;
+            } else |_| {}
+        }
+        if (text_owned == null) {
+            respondJsonError(req, alloc, .bad_gateway, "transcription failed on local gigaam and fallback");
+            return;
+        }
+    } else {
+        const prepared = prepareAudio(ctx, alloc, fields.file_bytes, fields.filename) catch {
+            respondJsonError(req, alloc, .unprocessable_entity, "audio transcode failed");
             return;
         };
+        defer prepared.deinit(alloc);
+
+        const over_max_sec = blk: {
+            if (ctx.cfg.gemini_max_sec == 0) break :blk false;
+            if (estimateOggOpusSeconds(prepared.bytes)) |sec| {
+                break :blk sec > ctx.cfg.gemini_max_sec;
+            }
+            break :blk false;
+        };
+
+        if (!over_max_sec) {
+            text_owned = transcribeWithGemini(
+                ctx,
+                alloc,
+                gemini_model,
+                prepared.bytes,
+                prepared.mime_type,
+            ) catch null;
+        }
+
+        if (text_owned == null and backend_hint != .gemini) {
+            text_owned = transcribeWithGigaam(ctx, alloc, prepared.bytes, prepared.ext) catch null;
+        }
+
+        if (text_owned == null) {
+            respondJsonError(req, alloc, .bad_gateway, "transcription failed on primary and fallback");
+            return;
+        }
     }
 
     const text = text_owned.?;
@@ -967,6 +1057,7 @@ fn handleConnection(ctx: *ServerContext, stream: std.Io.net.Stream) std.Io.Cance
         const method = req.head.method;
         const raw_target = req.head.target;
         const path = if (std.mem.indexOfScalar(u8, raw_target, '?')) |q| raw_target[0..q] else raw_target;
+        const backend_hint = parseQueryBackend(raw_target);
 
         // Copy content_type before readerExpectContinue invalidates head strings.
         var ct_copy: ?[]u8 = null;
@@ -984,7 +1075,7 @@ fn handleConnection(ctx: *ServerContext, stream: std.Io.net.Stream) std.Io.Cance
                 .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
             }) catch return;
         } else if (method == .POST and std.mem.eql(u8, path, "/v1/audio/transcriptions")) {
-            handleTranscription(ctx, &req, ct_copy);
+            handleTranscription(ctx, &req, ct_copy, backend_hint);
         } else {
             respondJsonError(&req, ctx.allocator, .not_found, "not found");
         }
@@ -1135,4 +1226,16 @@ test "buildGeminiInteractionsPayload formats inline audio and custom_vocabulary"
     try std.testing.expect(std.mem.indexOf(u8, payload, "\"model\":\"gemini-3.5-transcribe\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, payload, "\"data\":\"T2dnUw==\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, payload, "\"custom_vocabulary\":[\"zconnect\",\"GigaAM\"]") != null);
+}
+
+test "parseQueryBackend and isLocalGigaamModel route properly" {
+    try std.testing.expectEqual(BackendHint.auto, parseQueryBackend("/v1/audio/transcriptions"));
+    try std.testing.expectEqual(BackendHint.gigaam, parseQueryBackend("/v1/audio/transcriptions?backend=gigaam"));
+    try std.testing.expectEqual(BackendHint.gigaam, parseQueryBackend("/v1/audio/transcriptions?foo=1&backend=local"));
+    try std.testing.expectEqual(BackendHint.gemini, parseQueryBackend("/v1/audio/transcriptions?backend=gemini"));
+    try std.testing.expect(isLocalGigaamModel("gigaam-v3"));
+    try std.testing.expect(isLocalGigaamModel("GigaAM-local"));
+    try std.testing.expect(isLocalGigaamModel("local"));
+    try std.testing.expect(!isLocalGigaamModel("gemini-3.5-transcribe"));
+    try std.testing.expect(!isLocalGigaamModel("whisper-1"));
 }

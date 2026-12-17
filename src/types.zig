@@ -107,6 +107,7 @@ pub const ProjectConfig = struct {
     roles: []const RoleConfig = &.{},
     display: DisplayConfig = .{},
     auto_compress: AutoCompressConfig = .{},
+    speech_model: []const u8 = "",
     agent: AgentConfig = .{},
     telegram: TelegramPlatformConfig = .{},
 };

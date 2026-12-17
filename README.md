@@ -13,7 +13,7 @@ An ultra-low-memory **Zig 0.16** standalone rewrite/fork of `cc-connect`, focuse
 | Previous (`cc-connect` + Python ASR) | Go hub (~166 MB) + Python ASR / transcriber (~520 MB) | ~686 MB |
 | **`zconnect` suite** | `zconnect` + `zasr` + `ztranscribe` (static Zig binaries) | **~15–20 MB total** |
 
-Local offline ASR fallback (`scripts/gigaam-oneshot.py`) runs as a one-shot subprocess only when needed and exits immediately after transcription, keeping **0 MB** of model memory resident at idle.
+Local offline ASR (`zgigaam`) runs GigaAM v3 RNN-T + Silero VAD directly from Zig via `dlopen("libonnxruntime.so")` with **zero Python** and exits immediately after transcription, keeping **0 MB** of model memory resident at idle.
 
 ---
 
@@ -22,8 +22,9 @@ Local offline ASR fallback (`scripts/gigaam-oneshot.py`) runs as a one-shot subp
 | Binary | Role |
 |---|---|
 | `zconnect` | Unified Telegram bot hub bridging Telegram chats/topics to `acp` (`agy`), `codex`, and `pi` coding agents, with built-in cron scheduler and Unix-socket IPC. |
-| `zasr` | Lightweight OpenAI-compatible HTTP ASR server (`GET /health`, `POST /v1/audio/transcriptions`) using Gemini Transcribe (`gemini-3.5-transcribe`) with hot-reloading vocabulary (`ASR_VOCAB_FILE`) and lazy one-shot GigaAM v3 ONNX fallback (`scripts/gigaam-oneshot.py`). |
-| `ztranscribe` | Standalone Telegram long-polling daemon that transcribes incoming `voice` and `video_note` messages via `zasr` and optionally appends transcripts to `TRANSCRIBE_CHAT_LOG_DIR`. |
+| `zasr` | Lightweight OpenAI-compatible HTTP ASR server (`GET /health`, `POST /v1/audio/transcriptions`) supporting per-request routing (`?backend=gigaam\|gemini` or multipart `model=gigaam-v3` / `gemini-3.5-transcribe`) with hot-reloading vocabulary (`ASR_VOCAB_FILE`) and lazy one-shot `zgigaam` runner (`ASR_GIGAAM_BIN`). |
+| `zgigaam` | Native Zig GigaAM v3 RNN-T + Silero VAD ONNX CLI (`dlopen` against `libonnxruntime.so`, zero Python) for local CPU speech recognition with automatic 20s VAD chunking. |
+| `ztranscribe` | Standalone Telegram long-polling daemon that transcribes incoming `voice` and `video_note` messages via `zasr` (`TRANSCRIBE_ASR_MODEL`) and optionally appends transcripts to `TRANSCRIBE_CHAT_LOG_DIR`. |
 
 ---
 
@@ -62,6 +63,9 @@ zig build -Doptimize=ReleaseSafe
 
 # Cross-compile static Linux ARM64 (musl) binaries
 zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe
+
+# Cross-compile zgigaam (links libc for dlopen(libonnxruntime.so))
+zig build gigaam -Dtarget=aarch64-linux-gnu.2.39 -Doptimize=ReleaseSafe
 
 # Cross-compile static Linux x86_64 (musl) binaries
 zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
