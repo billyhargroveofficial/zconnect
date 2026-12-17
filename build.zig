@@ -60,6 +60,16 @@ pub fn build(b: *std.Build) void {
     const lib_tests = b.addTest(.{ .root_module = zconnect_mod });
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
 
+    const main_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zconnect", .module = zconnect_mod }},
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(main_tests).step);
+
     const asr_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/asr_main.zig"),

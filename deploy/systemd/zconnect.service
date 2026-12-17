@@ -1,0 +1,34 @@
+[Unit]
+Description=zconnect Telegram AI Agent Hub
+Documentation=https://github.com/example/zconnect
+After=network-online.target zasr.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zconnect
+Group=zconnect
+WorkingDirectory=/var/lib/zconnect
+EnvironmentFile=-/etc/zconnect/zconnect.env
+ExecStart=/usr/local/bin/zconnect -config /etc/zconnect/config.toml
+Restart=always
+RestartSec=3
+
+# Memory limits (zconnect itself uses ~5-10 MB RSS; leave headroom for agent subprocesses)
+# MemoryHigh=512M
+# MemoryMax=1G
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/zconnect /srv/workspace
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,171 @@
+# zconnect configuration example (drop-in compatible with cc-connect layout)
+# Copy to /etc/zconnect/config.toml (or ~/.cc-connect/config.toml) and replace placeholders.
+
+data_dir = "/var/lib/zconnect"
+log_level = "info"
+api_socket = "/var/lib/zconnect/run/api.sock"
+max_live_sessions = 8
+
+# Speech-to-text configuration used by zconnect for incoming Telegram voice/audio notes.
+# Point api_base at the bundled `zasr` HTTP daemon (OpenAI-compatible /v1/audio/transcriptions)
+# or any compatible Whisper / OpenAI transcription server.
+[speech]
+enabled = true
+provider = "openai"
+language = "" # Leave empty for auto-detection, or set ISO-639-1 (e.g. "en", "ru")
+api_base = "http://127.0.0.1:17432/v1"
+api_key = ""  # Optional when using local zasr; set if targeting a remote endpoint
+model = "gemini-3.5-transcribe"
+
+# ============================================================================
+# Project 1: Antigravity / ACP backend with full telegram-rich features
+# ============================================================================
+[[projects]]
+name = "workspace-acp"
+admin_from = "123456789"
+inject_sender = true
+reset_on_idle_mins = 0
+agent_session_idle_timeout_mins = 20
+idle_compact_mins = 0
+idle_compact_min_tokens = 70000
+reply_footer = true
+show_context_indicator = true
+show_workdir_indicator = false
+steer_mid_turn = true
+batch_queued = true
+disabled_commands = []
+
+[projects.display]
+# footer_style: "" (default), "statusline" (model/effort/context usage bar), or "command"
+footer_style = "statusline"
+# footer_command: external command invoked when footer_style = "command" (receives StatuslineInput JSON on stdin)
+footer_command = ""
+thinking_max_len = 0
+tool_max_len = 0
+
+[projects.auto_compress]
+enabled = true
+max_tokens = 120000
+min_gap_mins = 10
+
+[projects.users]
+default_role = "member"
+
+[projects.users.roles.admin]
+user_ids = ["123456789"]
+disabled_commands = []
+
+[projects.users.roles.member]
+user_ids = ["987654321"]
+disabled_commands = ["shell", "cron", "restart"]
+
+[projects.agent]
+type = "acp" # "acp" (alias "agy"), "codex", or "pi"
+
+[projects.agent.options]
+cmd = "agy"
+args = ["acp"]
+display_name = "Antigravity"
+work_dir = "/srv/workspace/app"
+model = ""
+reasoning_effort = ""
+mode = "yolo"
+
+[projects.agent.env]
+# Optional environment variables passed to the agent child process
+LANG = "C.UTF-8"
+
+[[projects.platforms]]
+type = "telegram-rich" # "telegram-rich" or "telegram"
+
+[projects.platforms.options]
+token = "YOUR_BOT_TOKEN"
+api_base = "https://api.telegram.org"
+allow_from = "123456789,987654321"
+allow_chats = "-1001234567890"
+commands_from = "123456789"
+reply_from = ""
+mention_only = true
+share_session_in_channel = false
+command_menu = true
+progress_style = "card"
+
+# Bot API 10.5 streaming drafts and rich Markdown->HTML rendering
+rich_draft_stream = true
+rich_tool_details = true
+rich_widgets = false
+rich_no_details = false
+topic_sidebar = false
+rich_local_media_dirs = "/srv/workspace/app/artifacts,/tmp/zconnect-media"
+
+# Group chat context logging & ephemeral commands (/ask, /tldr)
+chat_log_dir = "/var/lib/zconnect/chatlogs"
+context_inject_max = 40
+ephemeral_commands = "ask,tldr"
+ephemeral_commands_from = "123456789,987654321"
+
+# Optional per-chat/user ignore file
+ignore_file = "/var/lib/zconnect/ignore.txt"
+ignore_exempt = "123456789"
+
+# ============================================================================
+# Project 2: OpenAI Codex CLI backend
+# ============================================================================
+[[projects]]
+name = "workspace-codex"
+admin_from = "123456789"
+steer_mid_turn = true
+batch_queued = true
+
+[projects.agent]
+type = "codex"
+
+[projects.agent.options]
+cmd = "codex"
+args = []
+display_name = "Codex"
+work_dir = "/srv/workspace/codex-repo"
+model = "gpt-5.4"
+reasoning_effort = "high"
+mode = "yolo"
+codex_home = "/var/lib/zconnect/codex-home"
+
+[[projects.platforms]]
+type = "telegram-rich"
+
+[projects.platforms.options]
+token = "YOUR_SECOND_BOT_TOKEN"
+allow_from = "123456789"
+rich_draft_stream = true
+rich_tool_details = true
+
+# ============================================================================
+# Project 3: Pi Coding Agent RPC backend
+# ============================================================================
+[[projects]]
+name = "workspace-pi"
+admin_from = "123456789"
+steer_mid_turn = true
+batch_queued = true
+
+[projects.agent]
+type = "pi"
+
+[projects.agent.options]
+cmd = "pi"
+args = []
+display_name = "Pi"
+work_dir = "/srv/workspace/pi-repo"
+model = "claude-sonnet-4"
+thinking = "medium"
+mode = "yolo"
+rpc = true
+
+[[projects.platforms]]
+type = "telegram-rich"
+
+[projects.platforms.options]
+token = "YOUR_THIRD_BOT_TOKEN"
+allow_from = "123456789"
+rich_draft_stream = true
+rich_tool_details = true

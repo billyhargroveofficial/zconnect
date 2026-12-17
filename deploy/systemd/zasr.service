@@ -1,0 +1,46 @@
+[Unit]
+Description=zasr Local ASR HTTP Server (Gemini Transcribe + GigaAM Fallback)
+Documentation=https://github.com/example/zconnect
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zconnect
+Group=zconnect
+WorkingDirectory=/opt/zconnect
+# Optional /etc/zconnect/zasr.env variables:
+#   GEMINI_API_KEY=...          (or ASR_KEY_FILE=/etc/zconnect/gemini_api_key)
+#   ASR_HOST=127.0.0.1
+#   ASR_PORT=17432
+#   ASR_GEMINI_MODEL=gemini-3.5-transcribe
+#   ASR_GEMINI_MAX_SEC=180
+#   ASR_VOCAB_FILE=/etc/zconnect/vocab.txt
+#   ASR_GIGAAM_WORKER=/opt/zconnect/scripts/gigaam-oneshot.py
+#   ASR_GIGAAM_PYTHON=/opt/zconnect/venv/bin/python3
+#   ASR_MODELS_DIR=/var/lib/zconnect/asr-models
+#   ASR_STATE_DIR=/var/lib/zconnect/asr-state
+#   ASR_FFMPEG_BIN=/usr/bin/ffmpeg
+EnvironmentFile=-/etc/zconnect/zasr.env
+ExecStart=/usr/local/bin/zasr
+Restart=always
+RestartSec=3
+
+# Memory limits (zasr stays ~3-5 MB RSS idle; raise MemoryHigh/MemoryMax if GigaAM fallback runs)
+# MemoryHigh=128M
+# MemoryMax=512M
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/zconnect
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

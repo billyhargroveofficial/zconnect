@@ -1,0 +1,41 @@
+[Unit]
+Description=ztranscribe Telegram Voice & Video-Note Transcriber Daemon
+Documentation=https://github.com/example/zconnect
+After=network-online.target zasr.service
+Wants=network-online.target zasr.service
+
+[Service]
+Type=simple
+User=zconnect
+Group=zconnect
+WorkingDirectory=/var/lib/zconnect
+# Required/optional /etc/zconnect/ztranscribe.env variables:
+#   TRANSCRIBE_TOKEN=YOUR_BOT_TOKEN  (or TRANSCRIBE_TOKEN_FILE=/etc/zconnect/transcribe_token)
+#   TRANSCRIBE_CHAT_IDS=-1001234567890,123456789
+#   TRANSCRIBE_ASR_URL=http://127.0.0.1:17432/v1/audio/transcriptions
+#   TRANSCRIBE_ASR_MODEL=gemini-3.5-transcribe
+#   TRANSCRIBE_TG_API_BASE=https://api.telegram.org
+#   TRANSCRIBE_CHAT_LOG_DIR=/var/lib/zconnect/chatlogs
+EnvironmentFile=-/etc/zconnect/ztranscribe.env
+ExecStart=/usr/local/bin/ztranscribe
+Restart=always
+RestartSec=3
+
+# Memory limits (ztranscribe typically stays ~3-6 MB RSS idle)
+# MemoryHigh=32M
+# MemoryMax=64M
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/zconnect
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
