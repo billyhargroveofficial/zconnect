@@ -352,7 +352,7 @@ pub fn serializeDeleteMessageBody(allocator: Allocator, chat_id: i64, message_id
     return aw.toOwnedSlice();
 }
 
-/// Bot API 10.5 `sendMessageDraft` payload serializer.
+/// Bot API 10.5 `sendMessageDraft` payload serializer (plain/HTML fallback).
 pub fn serializeSendMessageDraftBody(
     allocator: Allocator,
     chat_id: i64,
@@ -374,6 +374,252 @@ pub fn serializeSendMessageDraftBody(
         if (pm.len > 0) {
             try jw.objectField("parse_mode");
             try jw.write(pm);
+        }
+    }
+    try jw.endObject();
+    return aw.toOwnedSlice();
+}
+
+/// Bot API 10.1 `sendRichMessage` JSON body serializer.
+pub fn serializeSendRichMessageBody(
+    allocator: Allocator,
+    chat_id: i64,
+    thread_id: i64,
+    markdown: []const u8,
+    reply_to_message_id: ?i64,
+    disable_notification: bool,
+) SerializeError![]u8 {
+    var aw: Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+    try jw.beginObject();
+    try jw.objectField("chat_id");
+    try jw.write(chat_id);
+    if (thread_id != 0) {
+        try jw.objectField("message_thread_id");
+        try jw.write(thread_id);
+    }
+    try jw.objectField("rich_message");
+    try jw.beginObject();
+    try jw.objectField("markdown");
+    try jw.write(markdown);
+    try jw.endObject();
+    if (reply_to_message_id) |rid| {
+        if (rid != 0) {
+            try jw.objectField("reply_parameters");
+            try jw.beginObject();
+            try jw.objectField("message_id");
+            try jw.write(rid);
+            try jw.objectField("allow_sending_without_reply");
+            try jw.write(true);
+            try jw.endObject();
+        }
+    }
+    if (disable_notification) {
+        try jw.objectField("disable_notification");
+        try jw.write(true);
+    }
+    try jw.endObject();
+    return aw.toOwnedSlice();
+}
+
+/// Bot API 10.1 `editMessageText` with `rich_message` payload serializer.
+pub fn serializeEditMessageRichBody(
+    allocator: Allocator,
+    chat_id: i64,
+    message_id: i64,
+    markdown: []const u8,
+) SerializeError![]u8 {
+    var aw: Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+    try jw.beginObject();
+    try jw.objectField("chat_id");
+    try jw.write(chat_id);
+    try jw.objectField("message_id");
+    try jw.write(message_id);
+    try jw.objectField("rich_message");
+    try jw.beginObject();
+    try jw.objectField("markdown");
+    try jw.write(markdown);
+    try jw.endObject();
+    try jw.endObject();
+    return aw.toOwnedSlice();
+}
+
+/// Bot API 10.5 `sendRichMessageDraft` (Markdown mode) payload serializer.
+pub fn serializeSendRichMessageDraftMarkdownBody(
+    allocator: Allocator,
+    chat_id: i64,
+    thread_id: i64,
+    draft_id: i64,
+    markdown: []const u8,
+    can_stop: bool,
+) SerializeError![]u8 {
+    var aw: Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+    try jw.beginObject();
+    try jw.objectField("chat_id");
+    try jw.write(chat_id);
+    if (thread_id != 0) {
+        try jw.objectField("message_thread_id");
+        try jw.write(thread_id);
+    }
+    try jw.objectField("draft_id");
+    try jw.write(draft_id);
+    try jw.objectField("rich_message");
+    try jw.beginObject();
+    try jw.objectField("markdown");
+    try jw.write(markdown);
+    try jw.endObject();
+    if (can_stop) {
+        try jw.objectField("can_stop");
+        try jw.write(true);
+    }
+    try jw.endObject();
+    return aw.toOwnedSlice();
+}
+
+/// Bot API 10.5 `sendRichMessageDraft` (native thinking + optional collapsed details blocks) serializer.
+pub fn serializeSendRichMessageDraftBlocksBody(
+    allocator: Allocator,
+    chat_id: i64,
+    thread_id: i64,
+    draft_id: i64,
+    details_summary: ?[]const u8,
+    details_lines: []const []const u8,
+    thinking_text: []const u8,
+    can_stop: bool,
+) SerializeError![]u8 {
+    var aw: Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+    try jw.beginObject();
+    try jw.objectField("chat_id");
+    try jw.write(chat_id);
+    if (thread_id != 0) {
+        try jw.objectField("message_thread_id");
+        try jw.write(thread_id);
+    }
+    try jw.objectField("draft_id");
+    try jw.write(draft_id);
+    try jw.objectField("rich_message");
+    try jw.beginObject();
+    try jw.objectField("blocks");
+    try jw.beginArray();
+
+    if (details_summary) |sum| {
+        if (details_lines.len > 0) {
+            try jw.beginObject();
+            try jw.objectField("type");
+            try jw.write("details");
+            try jw.objectField("summary");
+            try jw.write(sum);
+            try jw.objectField("blocks");
+            try jw.beginArray();
+            for (details_lines) |line| {
+                try jw.beginObject();
+                try jw.objectField("type");
+                try jw.write("paragraph");
+                try jw.objectField("text");
+                try jw.write(line);
+                try jw.endObject();
+            }
+            try jw.endArray();
+            try jw.objectField("is_open");
+            try jw.write(false);
+            try jw.endObject();
+        }
+    }
+
+    if (thinking_text.len > 0) {
+        try jw.beginObject();
+        try jw.objectField("type");
+        try jw.write("thinking");
+        try jw.objectField("text");
+        try jw.write(thinking_text);
+        try jw.endObject();
+    }
+
+    try jw.endArray();
+    try jw.endObject();
+    if (can_stop) {
+        try jw.objectField("can_stop");
+        try jw.write(true);
+    }
+    try jw.endObject();
+    return aw.toOwnedSlice();
+}
+
+pub const RichMediaAttachment = struct {
+    id: []const u8,
+    path: []const u8,
+};
+
+pub const WidgetParams = struct {
+    html: []const u8,
+    width: u32 = 0,
+    height: u32 = 0,
+    allow_queries: bool = false,
+    caption: []const u8 = "",
+    public_data: []const u8 = "",
+    chat_data: []const u8 = "",
+};
+
+/// Bot API 10.4 `sendWidget` JSON body serializer.
+pub fn serializeSendWidgetBody(
+    allocator: Allocator,
+    chat_id: i64,
+    thread_id: i64,
+    widget: WidgetParams,
+    reply_to_message_id: ?i64,
+) SerializeError![]u8 {
+    var aw: Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+    try jw.beginObject();
+    try jw.objectField("chat_id");
+    try jw.write(chat_id);
+    if (thread_id != 0) {
+        try jw.objectField("message_thread_id");
+        try jw.write(thread_id);
+    }
+    try jw.objectField("html");
+    try jw.write(widget.html);
+    if (widget.width > 0) {
+        try jw.objectField("width");
+        try jw.write(widget.width);
+    }
+    if (widget.height > 0) {
+        try jw.objectField("height");
+        try jw.write(widget.height);
+    }
+    if (widget.public_data.len > 0) {
+        try jw.objectField("public_data");
+        try jw.write(widget.public_data);
+    }
+    if (widget.chat_data.len > 0) {
+        try jw.objectField("chat_data");
+        try jw.write(widget.chat_data);
+    }
+    if (widget.caption.len > 0) {
+        try jw.objectField("caption");
+        try jw.write(widget.caption);
+    }
+    if (widget.allow_queries) {
+        try jw.objectField("allow_queries");
+        try jw.write(true);
+    }
+    if (reply_to_message_id) |rid| {
+        if (rid != 0) {
+            try jw.objectField("reply_parameters");
+            try jw.beginObject();
+            try jw.objectField("message_id");
+            try jw.write(rid);
+            try jw.objectField("allow_sending_without_reply");
+            try jw.write(true);
+            try jw.endObject();
         }
     }
     try jw.endObject();
@@ -1279,7 +1525,7 @@ pub const Client = struct {
         if (!meta.ok) return ApiError.TelegramApiError;
     }
 
-    /// Bot API 10.5 streaming draft update (`sendMessageDraft`).
+    /// Bot API 10.5 streaming draft update (`sendMessageDraft`, plain/HTML fallback).
     pub fn sendMessageDraft(
         self: *Client,
         chat_id: i64,
@@ -1305,6 +1551,182 @@ pub const Client = struct {
             if (meta.is_html_parse_error) return ApiError.TelegramHtmlParseError;
             return ApiError.TelegramApiError;
         }
+    }
+
+    /// Bot API 10.1 `sendRichMessage` (native server-side Markdown, up to 32768 chars).
+    pub fn sendRichMessage(
+        self: *Client,
+        chat_id: i64,
+        thread_id: i64,
+        markdown: []const u8,
+        reply_to_message_id: ?i64,
+        disable_notification: bool,
+    ) !i64 {
+        const req_body = try serializeSendRichMessageBody(
+            self.allocator,
+            chat_id,
+            thread_id,
+            markdown,
+            reply_to_message_id,
+            disable_notification,
+        );
+        defer self.allocator.free(req_body);
+
+        const resp_body = try self.postJson("sendRichMessage", req_body);
+        defer self.allocator.free(resp_body);
+
+        const meta = inspectApiEnvelope(self.allocator, resp_body);
+        if (!meta.ok) {
+            std.log.warn("telegram: sendRichMessage rejected: {s}", .{resp_body[0..@min(resp_body.len, 240)]});
+            return ApiError.TelegramApiError;
+        }
+        return extractResultMessageId(self.allocator, resp_body);
+    }
+
+    /// Bot API 10.1 `sendRichMessage` with inline attached local photos (`tg://photo?id=mN` + `attach://fN`).
+    pub fn sendRichMessageWithMedia(
+        self: *Client,
+        chat_id: i64,
+        thread_id: i64,
+        markdown: []const u8,
+        media: []const RichMediaAttachment,
+        reply_to_message_id: ?i64,
+    ) !i64 {
+        var mb = MultipartBuilder.init(self.allocator, null);
+        defer mb.deinit();
+
+        try mb.addIntField("chat_id", chat_id);
+        if (thread_id != 0) try mb.addIntField("message_thread_id", thread_id);
+        if (reply_to_message_id) |rid| {
+            if (rid != 0) {
+                var rp_buf: [96]u8 = undefined;
+                const rp_json = std.fmt.bufPrint(
+                    &rp_buf,
+                    "{{\"message_id\":{d},\"allow_sending_without_reply\":true}}",
+                    .{rid},
+                ) catch unreachable;
+                try mb.addField("reply_parameters", rp_json);
+            }
+        }
+
+        // Build rich_message JSON with media descriptors
+        var rm_aw: Io.Writer.Allocating = .init(self.allocator);
+        defer rm_aw.deinit();
+        var jw: std.json.Stringify = .{ .writer = &rm_aw.writer };
+        try jw.beginObject();
+        try jw.objectField("markdown");
+        try jw.write(markdown);
+        try jw.objectField("media");
+        try jw.beginArray();
+        for (media, 0..) |m, idx| {
+            var field_buf: [32]u8 = undefined;
+            const field_name = std.fmt.bufPrint(&field_buf, "f{d}", .{idx + 1}) catch unreachable;
+            var attach_buf: [48]u8 = undefined;
+            const attach_ref = std.fmt.bufPrint(&attach_buf, "attach://{s}", .{field_name}) catch unreachable;
+
+            try jw.beginObject();
+            try jw.objectField("id");
+            try jw.write(m.id);
+            try jw.objectField("media");
+            try jw.beginObject();
+            try jw.objectField("type");
+            try jw.write("photo");
+            try jw.objectField("media");
+            try jw.write(attach_ref);
+            try jw.endObject();
+            try jw.endObject();
+
+            const file_bytes = try Io.Dir.cwd().readFileAlloc(
+                self.io,
+                m.path,
+                self.allocator,
+                .limited(10 * 1024 * 1024),
+            );
+            defer self.allocator.free(file_bytes);
+            try mb.addFile(field_name, std.fs.path.basename(m.path), guessMimeType(m.path), file_bytes);
+        }
+        try jw.endArray();
+        try jw.endObject();
+
+        const rm_json = try rm_aw.toOwnedSlice();
+        defer self.allocator.free(rm_json);
+        try mb.addField("rich_message", rm_json);
+
+        const body = try mb.finish();
+        const ct = try mb.contentTypeAlloc();
+        defer self.allocator.free(ct);
+
+        const resp_body = blk: {
+            if (self.receiver_socket.len > 0) {
+                if (try self.tryPostUnixSocket("sendRichMessage", ct, body)) |resp| {
+                    break :blk resp;
+                }
+            }
+            break :blk try self.postWithRetry("sendRichMessage", ct, body);
+        };
+        defer self.allocator.free(resp_body);
+
+        const meta = inspectApiEnvelope(self.allocator, resp_body);
+        if (!meta.ok) {
+            std.log.warn("telegram: sendRichMessage(media) rejected: {s}", .{resp_body[0..@min(resp_body.len, 240)]});
+            return ApiError.TelegramApiError;
+        }
+        return extractResultMessageId(self.allocator, resp_body);
+    }
+
+    /// Bot API 10.1 `editMessageText` with `rich_message`.
+    pub fn editMessageRich(
+        self: *Client,
+        chat_id: i64,
+        message_id: i64,
+        markdown: []const u8,
+    ) !void {
+        const req_body = try serializeEditMessageRichBody(self.allocator, chat_id, message_id, markdown);
+        defer self.allocator.free(req_body);
+
+        const resp_body = try self.postJson("editMessageText", req_body);
+        defer self.allocator.free(resp_body);
+
+        const meta = inspectApiEnvelope(self.allocator, resp_body);
+        if (!meta.ok) {
+            if (meta.is_not_modified) return;
+            return ApiError.TelegramApiError;
+        }
+    }
+
+    /// Bot API 10.5 `sendRichMessageDraft` (accepts pre-serialized JSON body).
+    pub fn sendRichMessageDraftJson(self: *Client, req_body: []const u8) !void {
+        const resp_body = try self.postJson("sendRichMessageDraft", req_body);
+        defer self.allocator.free(resp_body);
+
+        const meta = inspectApiEnvelope(self.allocator, resp_body);
+        if (!meta.ok) {
+            if (meta.is_not_modified) return;
+            std.log.warn("telegram: sendRichMessageDraft rejected: {s}", .{resp_body[0..@min(resp_body.len, 240)]});
+            return ApiError.TelegramApiError;
+        }
+    }
+
+    /// Bot API 10.4 `sendWidget`.
+    pub fn sendWidget(
+        self: *Client,
+        chat_id: i64,
+        thread_id: i64,
+        widget: WidgetParams,
+        reply_to_message_id: ?i64,
+    ) !i64 {
+        const req_body = try serializeSendWidgetBody(self.allocator, chat_id, thread_id, widget, reply_to_message_id);
+        defer self.allocator.free(req_body);
+
+        const resp_body = try self.postJson("sendWidget", req_body);
+        defer self.allocator.free(resp_body);
+
+        const meta = inspectApiEnvelope(self.allocator, resp_body);
+        if (!meta.ok) {
+            std.log.warn("telegram: sendWidget rejected: {s}", .{resp_body[0..@min(resp_body.len, 240)]});
+            return ApiError.TelegramApiError;
+        }
+        return extractResultMessageId(self.allocator, resp_body);
     }
 
     fn sendMediaMultipart(
@@ -1957,4 +2379,42 @@ test "receiver_socket dual-transport Unix socket: POST /call/<method>, form-urle
     } else |err| {
         try std.testing.expect(err != ApiError.EmptyToken);
     }
+}
+
+test "Bot API 10.1/10.4/10.5 rich message, rich draft, and widget JSON serializers" {
+    const alloc = std.testing.allocator;
+
+    const rich_body = try serializeSendRichMessageBody(alloc, 12345, 0, "# Title\n\n| A | B |\n|---|---|\n| 1 | 2 |", 99, false);
+    defer alloc.free(rich_body);
+    try std.testing.expect(std.mem.indexOf(u8, rich_body, "\"rich_message\":{\"markdown\":\"# Title") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rich_body, "\"reply_parameters\":{\"message_id\":99,\"allow_sending_without_reply\":true}") != null);
+
+    const edit_rich = try serializeEditMessageRichBody(alloc, 12345, 77, "Updated **rich**");
+    defer alloc.free(edit_rich);
+    try std.testing.expectEqualStrings("{\"chat_id\":12345,\"message_id\":77,\"rich_message\":{\"markdown\":\"Updated **rich**\"}}", edit_rich);
+
+    const lines = [_][]const u8{ "⚡ bash: ls", "📖 read: a.zig" };
+    const draft_blocks = try serializeSendRichMessageDraftBlocksBody(alloc, 12345, 0, 7, "🔧 2 шага · 3s", &lines, "🔍 grep: foo · 3s", true);
+    defer alloc.free(draft_blocks);
+    try std.testing.expect(std.mem.indexOf(u8, draft_blocks, "\"draft_id\":7") != null);
+    try std.testing.expect(std.mem.indexOf(u8, draft_blocks, "\"type\":\"details\",\"summary\":\"🔧 2 шага · 3s\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, draft_blocks, "\"is_open\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, draft_blocks, "\"type\":\"thinking\",\"text\":\"🔍 grep: foo · 3s\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, draft_blocks, "\"can_stop\":true") != null);
+
+    const draft_md = try serializeSendRichMessageDraftMarkdownBody(alloc, 12345, 0, 7, "Hello **world**", true);
+    defer alloc.free(draft_md);
+    try std.testing.expectEqualStrings("{\"chat_id\":12345,\"draft_id\":7,\"rich_message\":{\"markdown\":\"Hello **world**\"},\"can_stop\":true}", draft_md);
+
+    const widget_body = try serializeSendWidgetBody(alloc, 12345, 0, .{
+        .html = "<div>ok</div>",
+        .width = 400,
+        .height = 240,
+        .allow_queries = true,
+        .caption = "Chart",
+    }, 10);
+    defer alloc.free(widget_body);
+    try std.testing.expect(std.mem.indexOf(u8, widget_body, "\"html\":\"<div>ok</div>\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, widget_body, "\"width\":400,\"height\":240") != null);
+    try std.testing.expect(std.mem.indexOf(u8, widget_body, "\"allow_queries\":true") != null);
 }

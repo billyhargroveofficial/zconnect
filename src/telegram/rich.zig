@@ -3,8 +3,59 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 pub const telegram_max_message_len: usize = 4096;
+pub const rich_max_message_len: usize = 30000;
 pub const rich_local_media_max: usize = 10;
 pub const rich_local_media_max_size: u64 = 10 * 1024 * 1024;
+
+pub const RichInlineMedia = struct {
+    id: []u8,
+    path: []u8,
+};
+
+pub const ExtractedRichMedia = struct {
+    markdown: []u8,
+    media: []RichInlineMedia,
+
+    pub fn deinit(self: *ExtractedRichMedia, allocator: Allocator) void {
+        allocator.free(self.markdown);
+        for (self.media) |m| {
+            allocator.free(m.id);
+            allocator.free(m.path);
+        }
+        allocator.free(self.media);
+        self.* = undefined;
+    }
+};
+
+pub const ExtractedWidget = struct {
+    html: []u8,
+    width: u32 = 0,
+    height: u32 = 0,
+    allow_queries: bool = false,
+    caption: []u8 = &.{},
+    public_data: []u8 = &.{},
+    chat_data: []u8 = &.{},
+
+    pub fn deinit(self: *ExtractedWidget, allocator: Allocator) void {
+        allocator.free(self.html);
+        if (self.caption.len > 0) allocator.free(self.caption);
+        if (self.public_data.len > 0) allocator.free(self.public_data);
+        if (self.chat_data.len > 0) allocator.free(self.chat_data);
+        self.* = undefined;
+    }
+};
+
+pub const ExtractedWidgetsResult = struct {
+    markdown: []u8,
+    widgets: []ExtractedWidget,
+
+    pub fn deinit(self: *ExtractedWidgetsResult, allocator: Allocator) void {
+        allocator.free(self.markdown);
+        for (self.widgets) |*w| w.deinit(allocator);
+        allocator.free(self.widgets);
+        self.* = undefined;
+    }
+};
 
 pub const RenderOptions = struct {
     /// When true, <details><summary>Title</summary>Body</details> is flattened into
@@ -268,6 +319,316 @@ pub fn prepareRichMarkdown(allocator: Allocator, md: []const u8) Allocator.Error
     const math_norm = try normalizeRichMath(allocator, md);
     defer allocator.free(math_norm);
     return markdownHardBreaks(allocator, math_norm);
+}
+
+/// Flatten `<details><summary>Title</summary>Body</details>` into `**Title**\nBody`
+/// for chats with `rich_no_details = true` (matches flattenRichDetails in rich.go).
+pub fn flattenRichDetails(allocator: Allocator, md: []const u8) Allocator.Error![]u8 {
+    if (indexOfIgnoreCase(md, 0, "<details") == null and indexOfIgnoreCase(md, 0, "<summary") == null) {
+        return allocator.dupe(u8, md);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < md.len) {
+        if (startsWithIgnoreCase(md[i..], "<details")) {
+            const gt = std.mem.indexOfScalarPos(u8, md, i, '>') orelse {
+                try out.appendSlice(allocator, md[i..]);
+                break;
+            };
+            i = gt + 1;
+            // Skip whitespace before optional <summary>
+            var j = i;
+            while (j < md.len and isSpaceByte(md[j])) : (j += 1) {}
+            if (startsWithIgnoreCase(md[j..], "<summary")) {
+                if (std.mem.indexOfScalarPos(u8, md, j, '>')) |s_gt| {
+                    if (indexOfIgnoreCase(md, s_gt + 1, "</summary>")) |s_close| {
+                        const title = std.mem.trim(u8, md[s_gt + 1 .. s_close], " \t\r\n");
+                        if (title.len > 0) {
+                            try out.appendSlice(allocator, "**");
+                            try out.appendSlice(allocator, title);
+                            try out.appendSlice(allocator, "**\n");
+                        }
+                        i = s_close + "</summary>".len;
+                        continue;
+                    }
+                }
+            }
+            continue;
+        }
+        if (startsWithIgnoreCase(md[i..], "</details") or startsWithIgnoreCase(md[i..], "<summary") or startsWithIgnoreCase(md[i..], "</summary")) {
+            if (std.mem.indexOfScalarPos(u8, md, i, '>')) |gt| {
+                i = gt + 1;
+                continue;
+            }
+        }
+        try out.append(allocator, md[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Extract local image references for Bot API 10.1 `sendRichMessage`:
+/// when `upload` is true and the path is inside `allowed_dirs_csv`, rewrites
+/// `![alt](/abs/path.png)` -> `![alt](tg://photo?id=mN)` and records `{id, path}`.
+/// Disallowed paths (or when `upload == false`) degrade to `_alt_`.
+pub fn extractRichLocalMedia(
+    allocator: Allocator,
+    io: Io,
+    md: []const u8,
+    allowed_dirs_csv: []const u8,
+    upload: bool,
+) Allocator.Error!ExtractedRichMedia {
+    var allowed_dirs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (allowed_dirs.items) |d| allocator.free(d);
+        allowed_dirs.deinit(allocator);
+    }
+
+    if (upload) {
+        var dir_it = std.mem.splitScalar(u8, allowed_dirs_csv, ',');
+        while (dir_it.next()) |raw_dir| {
+            const trimmed = std.mem.trim(u8, raw_dir, " \t\r\n");
+            if (trimmed.len == 0 or trimmed[0] != '/') continue;
+            if (hasParentTraversal(trimmed)) continue;
+            const canonical: []u8 = blk: {
+                if (Io.Dir.realPathFileAbsoluteAlloc(io, trimmed, allocator)) |rp| {
+                    const clean = std.mem.trimEnd(u8, rp, "/");
+                    const duped = try allocator.dupe(u8, if (clean.len == 0) "/" else clean);
+                    allocator.free(rp);
+                    break :blk duped;
+                } else |_| {
+                    const clean = std.mem.trimEnd(u8, trimmed, "/");
+                    break :blk try allocator.dupe(u8, if (clean.len == 0) "/" else clean);
+                }
+            };
+            try allowed_dirs.append(allocator, canonical);
+        }
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var media_list: std.ArrayList(RichInlineMedia) = .empty;
+    errdefer {
+        for (media_list.items) |m| {
+            allocator.free(m.id);
+            allocator.free(m.path);
+        }
+        media_list.deinit(allocator);
+    }
+
+    var i: usize = 0;
+    var in_fence = false;
+    var at_line_start = true;
+    while (i < md.len) {
+        if (at_line_start) {
+            const line_end = std.mem.indexOfScalarPos(u8, md, i, '\n') orelse md.len;
+            const trimmed_line = std.mem.trim(u8, md[i..line_end], " \t\r");
+            if (std.mem.startsWith(u8, trimmed_line, "```") or std.mem.startsWith(u8, trimmed_line, "~~~")) {
+                in_fence = !in_fence;
+                const slice_end = if (line_end < md.len) line_end + 1 else md.len;
+                try out.appendSlice(allocator, md[i..slice_end]);
+                i = slice_end;
+                at_line_start = true;
+                continue;
+            }
+        }
+        if (!in_fence and md[i] == '`') {
+            var j = i + 1;
+            while (j < md.len and md[j] == '`') : (j += 1) {}
+            const marker = md[i..j];
+            if (matchingRichMarker(md, j, marker)) |end| {
+                try out.appendSlice(allocator, md[i .. end + marker.len]);
+                at_line_start = (md[end + marker.len - 1] == '\n');
+                i = end + marker.len;
+                continue;
+            }
+        }
+        if (!in_fence and i + 4 < md.len and md[i] == '!' and md[i + 1] == '[') {
+            if (parseLocalImageRef(md, i)) |ref| {
+                const alt = std.mem.trim(u8, ref.alt, " \t\r\n");
+                if (upload and media_list.items.len < rich_local_media_max) {
+                    if (try resolveAllowedLocalMedia(allocator, io, allowed_dirs.items, ref.path)) |resolved_path| {
+                        errdefer allocator.free(resolved_path);
+                        const id = try std.fmt.allocPrint(allocator, "m{d}", .{media_list.items.len + 1});
+                        errdefer allocator.free(id);
+                        try media_list.append(allocator, .{ .id = id, .path = resolved_path });
+                        try out.appendSlice(allocator, "![");
+                        try out.appendSlice(allocator, alt);
+                        try out.appendSlice(allocator, "](tg://photo?id=");
+                        try out.appendSlice(allocator, id);
+                        try out.append(allocator, ')');
+                        i = ref.end;
+                        at_line_start = false;
+                        continue;
+                    }
+                }
+                const fallback_alt = if (alt.len > 0) alt else "изображение";
+                try out.append(allocator, '_');
+                try out.appendSlice(allocator, fallback_alt);
+                try out.append(allocator, '_');
+                i = ref.end;
+                at_line_start = false;
+                continue;
+            }
+        }
+        try out.append(allocator, md[i]);
+        at_line_start = (md[i] == '\n');
+        i += 1;
+    }
+
+    return .{
+        .markdown = try out.toOwnedSlice(allocator),
+        .media = try media_list.toOwnedSlice(allocator),
+    };
+}
+
+/// Extract ```telegram-widget ... ``` blocks for Bot API 10.4 `sendWidget`.
+pub fn extractTelegramWidgets(allocator: Allocator, md: []const u8) Allocator.Error!ExtractedWidgetsResult {
+    if (std.mem.indexOf(u8, md, "telegram-widget") == null) {
+        return .{
+            .markdown = try allocator.dupe(u8, md),
+            .widgets = try allocator.alloc(ExtractedWidget, 0),
+        };
+    }
+
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer lines.deinit(allocator);
+    var it = std.mem.splitScalar(u8, md, '\n');
+    while (it.next()) |line| {
+        const clean = if (line.len > 0 and line[line.len - 1] == '\r') line[0 .. line.len - 1] else line;
+        try lines.append(allocator, clean);
+    }
+
+    var rem: std.ArrayList(u8) = .empty;
+    defer rem.deinit(allocator);
+    var widgets: std.ArrayList(ExtractedWidget) = .empty;
+    errdefer {
+        for (widgets.items) |*w| w.deinit(allocator);
+        widgets.deinit(allocator);
+    }
+
+    var i: usize = 0;
+    while (i < lines.items.len) {
+        const trimmed = std.mem.trim(u8, lines.items[i], " \t");
+        if (parseFenceOpen(trimmed)) |fence| {
+            if (std.mem.eql(u8, fence.lang, "telegram-widget")) {
+                var body: std.ArrayList(u8) = .empty;
+                defer body.deinit(allocator);
+                var j = i + 1;
+                var closed = false;
+                while (j < lines.items.len) : (j += 1) {
+                    if (isFenceClose(std.mem.trim(u8, lines.items[j], " \t"), fence.char, fence.len)) {
+                        closed = true;
+                        break;
+                    }
+                    if (body.items.len > 0) try body.append(allocator, '\n');
+                    try body.appendSlice(allocator, lines.items[j]);
+                }
+                if (closed) {
+                    const attr_start = std.mem.indexOf(u8, trimmed, "telegram-widget").? + "telegram-widget".len;
+                    const attrs = std.mem.trim(u8, trimmed[attr_start..], " \t");
+                    var w = ExtractedWidget{
+                        .html = try allocator.dupe(u8, std.mem.trim(u8, body.items, " \t\r\n")),
+                    };
+                    errdefer w.deinit(allocator);
+                    try parseWidgetAttrs(allocator, attrs, &w);
+                    try widgets.append(allocator, w);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        if (rem.items.len > 0) try rem.append(allocator, '\n');
+        try rem.appendSlice(allocator, lines.items[i]);
+        i += 1;
+    }
+
+    return .{
+        .markdown = try allocator.dupe(u8, std.mem.trim(u8, rem.items, " \t\r\n")),
+        .widgets = try widgets.toOwnedSlice(allocator),
+    };
+}
+
+fn parseWidgetAttrs(allocator: Allocator, s: []const u8, w: *ExtractedWidget) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < s.len) {
+        while (i < s.len and isSpaceByte(s[i])) : (i += 1) {}
+        if (i >= s.len) break;
+        const ks = i;
+        while (i < s.len and s[i] != '=' and !isSpaceByte(s[i])) : (i += 1) {}
+        const key = s[ks..i];
+        if (i >= s.len or s[i] != '=') continue;
+        i += 1;
+        if (i >= s.len) break;
+
+        var val_buf: std.ArrayList(u8) = .empty;
+        defer val_buf.deinit(allocator);
+        if (s[i] == '"' or s[i] == '\'') {
+            const q = s[i];
+            i += 1;
+            while (i < s.len and s[i] != q) : (i += 1) {
+                if (s[i] == '\\' and i + 1 < s.len) i += 1;
+                try val_buf.append(allocator, s[i]);
+            }
+            if (i < s.len and s[i] == q) i += 1;
+        } else {
+            const vs = i;
+            while (i < s.len and !isSpaceByte(s[i])) : (i += 1) {}
+            try val_buf.appendSlice(allocator, s[vs..i]);
+        }
+
+        if (std.ascii.eqlIgnoreCase(key, "width")) {
+            w.width = std.fmt.parseInt(u32, val_buf.items, 10) catch w.width;
+        } else if (std.ascii.eqlIgnoreCase(key, "height")) {
+            w.height = std.fmt.parseInt(u32, val_buf.items, 10) catch w.height;
+        } else if (std.ascii.eqlIgnoreCase(key, "allow_queries")) {
+            w.allow_queries = std.ascii.eqlIgnoreCase(val_buf.items, "true") or std.mem.eql(u8, val_buf.items, "1");
+        } else if (std.ascii.eqlIgnoreCase(key, "caption")) {
+            if (w.caption.len > 0) allocator.free(w.caption);
+            w.caption = try allocator.dupe(u8, val_buf.items);
+        } else if (std.ascii.eqlIgnoreCase(key, "public_data")) {
+            if (w.public_data.len > 0) allocator.free(w.public_data);
+            w.public_data = try allocator.dupe(u8, val_buf.items);
+        } else if (std.ascii.eqlIgnoreCase(key, "chat_data")) {
+            if (w.chat_data.len > 0) allocator.free(w.chat_data);
+            w.chat_data = try allocator.dupe(u8, val_buf.items);
+        }
+    }
+}
+
+/// Split long Markdown into <= max_len chunks on paragraph/newline boundaries (used only >30k).
+pub fn splitRichMarkdownChunks(allocator: Allocator, md: []const u8, max_len: usize) Allocator.Error![][]u8 {
+    var chunks: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (chunks.items) |c| allocator.free(c);
+        chunks.deinit(allocator);
+    }
+    if (md.len == 0) return chunks.toOwnedSlice(allocator);
+    if (md.len <= max_len) {
+        try chunks.append(allocator, try allocator.dupe(u8, md));
+        return chunks.toOwnedSlice(allocator);
+    }
+    var rest = md;
+    while (rest.len > 0) {
+        if (rest.len <= max_len) {
+            try chunks.append(allocator, try allocator.dupe(u8, std.mem.trim(u8, rest, "\n")));
+            break;
+        }
+        var cut = max_len;
+        while (cut > 0 and (rest[cut] & 0xC0) == 0x80) : (cut -= 1) {}
+        const window = rest[0..cut];
+        if (std.mem.lastIndexOf(u8, window, "\n\n")) |p| {
+            if (p > max_len / 2) cut = p;
+        } else if (std.mem.lastIndexOfScalar(u8, window, '\n')) |p| {
+            if (p > max_len / 2) cut = p;
+        }
+        const piece = std.mem.trim(u8, rest[0..cut], "\n");
+        if (piece.len > 0) try chunks.append(allocator, try allocator.dupe(u8, piece));
+        rest = std.mem.trimStart(u8, rest[cut..], "\n");
+    }
+    return chunks.toOwnedSlice(allocator);
 }
 
 fn startsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -839,14 +1200,36 @@ fn utf8DisplayWidth(s: []const u8) usize {
     return std.unicode.utf8CountCodepoints(s) catch s.len;
 }
 
+fn stripInlineMarkdownForPre(allocator: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (i + 1 < raw.len and ((raw[i] == '*' and raw[i + 1] == '*') or (raw[i] == '_' and raw[i + 1] == '_') or (raw[i] == '~' and raw[i + 1] == '~'))) {
+            i += 2;
+            continue;
+        }
+        if (raw[i] == '`' or raw[i] == '*') {
+            i += 1;
+            continue;
+        }
+        try out.append(allocator, raw[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 fn renderTable(
     allocator: Allocator,
     out: *std.ArrayList(u8),
     table_lines: []const []const u8,
 ) Allocator.Error!void {
-    var rows: std.ArrayList(std.ArrayList([]const u8)) = .empty;
+    var rows: std.ArrayList(std.ArrayList([]u8)) = .empty;
     defer {
-        for (rows.items) |*r| r.deinit(allocator);
+        for (rows.items) |*r| {
+            for (r.items) |cell| allocator.free(cell);
+            r.deinit(allocator);
+        }
         rows.deinit(allocator);
     }
 
@@ -855,17 +1238,24 @@ fn renderTable(
 
     for (table_lines, 0..) |line, ridx| {
         if (ridx == 1) continue; // skip separator row
-        var cells = try splitTableCells(allocator, line);
-        errdefer cells.deinit(allocator);
-        for (cells.items, 0..) |cell, cidx| {
-            const w = utf8DisplayWidth(cell);
+        var raw_cells = try splitTableCells(allocator, line);
+        defer raw_cells.deinit(allocator);
+        var clean_cells: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (clean_cells.items) |c| allocator.free(c);
+            clean_cells.deinit(allocator);
+        }
+        for (raw_cells.items, 0..) |cell, cidx| {
+            const stripped = try stripInlineMarkdownForPre(allocator, cell);
+            try clean_cells.append(allocator, stripped);
+            const w = utf8DisplayWidth(stripped);
             if (cidx >= col_widths.items.len) {
                 try col_widths.append(allocator, w);
             } else if (w > col_widths.items[cidx]) {
                 col_widths.items[cidx] = w;
             }
         }
-        try rows.append(allocator, cells);
+        try rows.append(allocator, clean_cells);
     }
 
     try out.appendSlice(allocator, "<pre>");
@@ -1571,4 +1961,41 @@ test "splitHtmlChunks preserves tag balance and respects max_len" {
         try updateTagStack(alloc, &stack, chunk);
         try std.testing.expectEqual(@as(usize, 0), stack.items.len);
     }
+}
+
+test "Bot API 10.1 rich helpers: flattenRichDetails, extractTelegramWidgets, splitRichMarkdownChunks, clean table HTML fallback" {
+    const alloc = std.testing.allocator;
+
+    const flattened = try flattenRichDetails(alloc, "<details>\n<summary>Steps</summary>\nLine 1\n</details>\nDone");
+    defer alloc.free(flattened);
+    try std.testing.expect(std.mem.indexOf(u8, flattened, "**Steps**\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flattened, "<details>") == null);
+
+    const widget_md = "Intro\n\n```telegram-widget width=360 height=200 caption=\"Demo\"\n<h1>Hi</h1>\n```\n\nOutro";
+    var wres = try extractTelegramWidgets(alloc, widget_md);
+    defer wres.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), wres.widgets.len);
+    try std.testing.expectEqual(@as(u32, 360), wres.widgets[0].width);
+    try std.testing.expectEqual(@as(u32, 200), wres.widgets[0].height);
+    try std.testing.expectEqualStrings("Demo", wres.widgets[0].caption);
+    try std.testing.expectEqualStrings("<h1>Hi</h1>", wres.widgets[0].html);
+    try std.testing.expect(std.mem.indexOf(u8, wres.markdown, "Intro") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wres.markdown, "Outro") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wres.markdown, "telegram-widget") == null);
+
+    // HTML fallback table strips raw inline markdown markers instead of printing literal ** or `
+    const tbl_md = "| Item | Amount |\n|---|---|\n| **Total** | `56 400` |";
+    const tbl_html = try markdownToHtml(alloc, tbl_md, .{});
+    defer alloc.free(tbl_html);
+    try std.testing.expect(std.mem.indexOf(u8, tbl_html, "**Total**") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tbl_html, "`56 400`") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tbl_html, "Total") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tbl_html, "56 400") != null);
+
+    const md_chunks = try splitRichMarkdownChunks(alloc, "Para 1\n\nPara 2\n\nPara 3", 10);
+    defer {
+        for (md_chunks) |c| alloc.free(c);
+        alloc.free(md_chunks);
+    }
+    try std.testing.expectEqual(@as(usize, 3), md_chunks.len);
 }

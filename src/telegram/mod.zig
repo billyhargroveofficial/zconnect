@@ -437,9 +437,144 @@ pub const TelegramBot = struct {
         );
     }
 
-    /// Render Markdown -> Telegram HTML, split into safe <= 4096-char chunks, send all chunks
-    /// (falling back to plain text on HTML parse errors), and upload any extracted local media.
+    fn isRichMode(self: *const TelegramBot) bool {
+        return std.ascii.eqlIgnoreCase(std.mem.trim(u8, self.config.kind, " \t"), "telegram-rich");
+    }
+
+    fn prepareRichBody(self: *TelegramBot, raw_md: []const u8) ![]u8 {
+        const shaped = if (self.config.rich_no_details)
+            try rich.flattenRichDetails(self.allocator, raw_md)
+        else
+            try self.allocator.dupe(u8, raw_md);
+        defer self.allocator.free(shaped);
+        return rich.prepareRichMarkdown(self.allocator, shaped);
+    }
+
+    /// Send via Bot API 10.1 `sendRichMessage` (native server-side Markdown: real tables,
+    /// headings, math, `<details>`, inline `tg://photo?id=` uploads, 32k limit) when
+    /// `type = "telegram-rich"`. Automatically falls back to HTML `sendMessage` on any failure.
     pub fn sendReply(
+        self: *TelegramBot,
+        chat_id: i64,
+        markdown: []const u8,
+        reply_to_message_id: ?i64,
+        footer: ?[]const u8,
+    ) !void {
+        if (self.isRichMode()) {
+            // Extract optional ```telegram-widget``` blocks in private chats when rich_widgets=true
+            var widget_res: ?rich.ExtractedWidgetsResult = null;
+            defer if (widget_res) |*wr| wr.deinit(self.allocator);
+
+            var prose_md = markdown;
+            if (self.config.rich_widgets and chat_id > 0) {
+                const wr = try rich.extractTelegramWidgets(self.allocator, markdown);
+                if (wr.widgets.len > 0) {
+                    widget_res = wr;
+                    prose_md = widget_res.?.markdown;
+                } else {
+                    var mutable_wr = wr;
+                    mutable_wr.deinit(self.allocator);
+                }
+            }
+
+            var full_md: std.ArrayList(u8) = .empty;
+            defer full_md.deinit(self.allocator);
+            const trimmed_prose = std.mem.trim(u8, prose_md, " \t\r\n");
+            try full_md.appendSlice(self.allocator, trimmed_prose);
+            if (footer) |f| {
+                const trimmed_footer = std.mem.trim(u8, f, " \t\r\n");
+                if (trimmed_footer.len > 0) {
+                    if (full_md.items.len > 0) try full_md.appendSlice(self.allocator, "\n\n");
+                    try full_md.append(self.allocator, '`');
+                    try full_md.appendSlice(self.allocator, trimmed_footer);
+                    try full_md.append(self.allocator, '`');
+                }
+            }
+
+            var sent_prose = false;
+            if (full_md.items.len > 0) {
+                const prepared = try self.prepareRichBody(full_md.items);
+                defer self.allocator.free(prepared);
+
+                var rich_media = try rich.extractRichLocalMedia(
+                    self.allocator,
+                    self.io,
+                    prepared,
+                    self.config.rich_local_media_dirs,
+                    true,
+                );
+                defer rich_media.deinit(self.allocator);
+
+                const chunks = try rich.splitRichMarkdownChunks(
+                    self.allocator,
+                    rich_media.markdown,
+                    rich.rich_max_message_len,
+                );
+                defer {
+                    for (chunks) |c| self.allocator.free(c);
+                    self.allocator.free(chunks);
+                }
+
+                var rich_ok = true;
+                for (chunks, 0..) |chunk, idx| {
+                    const reply_id: ?i64 = if (idx == 0) reply_to_message_id else null;
+                    if (idx == 0 and rich_media.media.len > 0) {
+                        var atts = try self.allocator.alloc(api.RichMediaAttachment, rich_media.media.len);
+                        defer self.allocator.free(atts);
+                        for (rich_media.media, 0..) |m, mi| {
+                            atts[mi] = .{ .id = m.id, .path = m.path };
+                        }
+                        if (self.client.sendRichMessageWithMedia(chat_id, 0, chunk, atts, reply_id)) |_| {
+                            sent_prose = true;
+                            continue;
+                        } else |_| {
+                            // Retry without inline uploads before falling back to HTML
+                            if (self.client.sendRichMessage(chat_id, 0, chunk, reply_id, false)) |_| {
+                                sent_prose = true;
+                                continue;
+                            } else |_| {
+                                rich_ok = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        if (self.client.sendRichMessage(chat_id, 0, chunk, reply_id, false)) |_| {
+                            sent_prose = true;
+                        } else |_| {
+                            rich_ok = false;
+                            break;
+                        }
+                    }
+                }
+
+                if (!rich_ok) {
+                    try self.sendReplyHtmlFallback(chat_id, prose_md, reply_to_message_id, footer);
+                    sent_prose = true;
+                }
+            }
+
+            if (widget_res) |wr| {
+                for (wr.widgets, 0..) |w, wi| {
+                    if (w.html.len == 0) continue;
+                    const rid: ?i64 = if (!sent_prose and wi == 0) reply_to_message_id else null;
+                    _ = self.client.sendWidget(chat_id, 0, .{
+                        .html = w.html,
+                        .width = w.width,
+                        .height = w.height,
+                        .allow_queries = w.allow_queries,
+                        .caption = w.caption,
+                        .public_data = w.public_data,
+                        .chat_data = w.chat_data,
+                    }, rid) catch {};
+                }
+            }
+            return;
+        }
+
+        try self.sendReplyHtmlFallback(chat_id, markdown, reply_to_message_id, footer);
+    }
+
+    fn sendReplyHtmlFallback(
         self: *TelegramBot,
         chat_id: i64,
         markdown: []const u8,
@@ -486,7 +621,6 @@ pub const TelegramBot = struct {
                 const reply_id: ?i64 = if (idx == 0) reply_to_message_id else null;
                 _ = self.client.sendMessage(chat_id, chunk, "HTML", reply_id, false, null) catch |err| switch (err) {
                     api.ApiError.TelegramHtmlParseError => blk: {
-                        // Fallback to plain text if Telegram rejects HTML entities
                         break :blk try self.client.sendMessage(chat_id, chunk, null, reply_id, false, null);
                     },
                     else => return err,
@@ -680,13 +814,8 @@ pub const DraftStream = struct {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
 
-        var sum_buf: [128]u8 = undefined;
-        const step_word = russianStepWord(self.tool_steps.items.len);
-        const summary = std.fmt.bufPrint(
-            &sum_buf,
-            "🔧 {d} {s} · {d}s",
-            .{ self.tool_steps.items.len, step_word, @max(0, elapsed_sec) },
-        ) catch "🔧 шаги";
+        const summary = try self.formatDetailsSummaryAlloc(allocator, self.tool_steps.items, elapsed_sec);
+        defer allocator.free(summary);
 
         try out.appendSlice(allocator, "<details>\n<summary>");
         try out.appendSlice(allocator, summary);
@@ -696,11 +825,11 @@ pub const DraftStream = struct {
             if (idx > 0) try out.append(allocator, '\n');
             try out.appendSlice(allocator, toolStepEmoji(step.tool_name));
             try out.appendSlice(allocator, " **");
-            try out.appendSlice(allocator, step.tool_name);
+            try appendEscapedAsterisks(allocator, &out, step.tool_name);
             try out.appendSlice(allocator, "**");
             if (step.summary.len > 0) {
                 try out.appendSlice(allocator, " *");
-                try out.appendSlice(allocator, step.summary);
+                try appendEscapedAsterisks(allocator, &out, step.summary);
                 try out.append(allocator, '*');
             }
         }
@@ -708,7 +837,161 @@ pub const DraftStream = struct {
         return try out.toOwnedSlice(allocator);
     }
 
-    /// Flush throttled draft (`sendMessageDraft`) or progress card (`sendMessage`/`editMessageText`).
+    fn formatDetailsSummaryAlloc(self: *const DraftStream, allocator: Allocator, steps: []const ToolStep, elapsed_sec: i64) Allocator.Error![]u8 {
+        _ = self;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+
+        var cnt_buf: [64]u8 = undefined;
+        const cnt_str = std.fmt.bufPrint(&cnt_buf, "🔧 {d} {s}", .{ steps.len, russianStepWord(steps.len) }) catch "🔧 шаги";
+        try out.appendSlice(allocator, cnt_str);
+
+        // Append up to 3 unique tool names in parentheses (matches orig rich_draft.go)
+        var unique: [3][]const u8 = undefined;
+        var unique_len: usize = 0;
+        var more = false;
+        for (steps) |st| {
+            if (st.tool_name.len == 0) continue;
+            var seen = false;
+            for (unique[0..unique_len]) |u| {
+                if (std.ascii.eqlIgnoreCase(u, st.tool_name)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+            if (unique_len < 3) {
+                unique[unique_len] = st.tool_name;
+                unique_len += 1;
+            } else {
+                more = true;
+                break;
+            }
+        }
+        if (unique_len > 0) {
+            try out.appendSlice(allocator, " (");
+            for (unique[0..unique_len], 0..) |u, idx| {
+                if (idx > 0) try out.appendSlice(allocator, ", ");
+                try out.appendSlice(allocator, u);
+            }
+            if (more) try out.appendSlice(allocator, ", …");
+            try out.append(allocator, ')');
+        }
+
+        var sec_buf: [32]u8 = undefined;
+        const sec_str = std.fmt.bufPrint(&sec_buf, " · {d}s", .{@max(0, elapsed_sec)}) catch "";
+        try out.appendSlice(allocator, sec_str);
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// Build Bot API 10.5 `sendRichMessageDraft` JSON body matching original `rich_draft.go`.
+    fn buildRichDraftJsonAlloc(self: *const DraftStream, allocator: Allocator, now_ms: i64) !?[]u8 {
+        const elapsed_sec: i64 = @max(0, @divTrunc(now_ms - self.started_at_ms, 1000));
+        const live_text = std.mem.trim(u8, self.text_buf.items, " \t\r\n");
+
+        // When assistant prose is streaming, send rich Markdown draft (with optional collapsed tools)
+        if (live_text.len > 0) {
+            var md_buf: std.ArrayList(u8) = .empty;
+            defer md_buf.deinit(allocator);
+            if (try self.formatCompletedToolsDetails(allocator, elapsed_sec)) |details| {
+                defer allocator.free(details);
+                try md_buf.appendSlice(allocator, details);
+                try md_buf.appendSlice(allocator, "\n\n");
+            }
+            try md_buf.appendSlice(allocator, live_text);
+
+            const shaped = if (self.bot.config.rich_no_details)
+                try rich.flattenRichDetails(allocator, md_buf.items)
+            else
+                try allocator.dupe(u8, md_buf.items);
+            defer allocator.free(shaped);
+
+            const prepared = try rich.prepareRichMarkdown(allocator, shaped);
+            defer allocator.free(prepared);
+
+            var clean_media = try rich.extractRichLocalMedia(allocator, self.bot.io, prepared, "", false);
+            defer clean_media.deinit(allocator);
+
+            const body_slice = if (clean_media.markdown.len > rich.rich_max_message_len)
+                clean_media.markdown[clean_media.markdown.len - rich.rich_max_message_len ..]
+            else
+                clean_media.markdown;
+
+            return try api.serializeSendRichMessageDraftMarkdownBody(
+                allocator,
+                self.chat_id,
+                0,
+                self.draft_id,
+                body_slice,
+                true,
+            );
+        }
+
+        // Before prose arrives: native Bot API 10.5 `blocks` (collapsed `details` + live `thinking`)
+        var step_lines: std.ArrayList([]u8) = .empty;
+        defer {
+            for (step_lines.items) |l| allocator.free(l);
+            step_lines.deinit(allocator);
+        }
+
+        var active_line: []u8 = undefined;
+        var has_active = false;
+        defer if (has_active) allocator.free(active_line);
+
+        var summary_opt: ?[]u8 = null;
+        defer if (summary_opt) |s| allocator.free(s);
+
+        if (self.tool_steps.items.len > 0) {
+            const last = self.tool_steps.items[self.tool_steps.items.len - 1];
+            const earlier = self.tool_steps.items[0 .. self.tool_steps.items.len - 1];
+            if (earlier.len > 0) {
+                summary_opt = try self.formatDetailsSummaryAlloc(allocator, earlier, elapsed_sec);
+                for (earlier) |st| {
+                    const line = if (st.summary.len > 0)
+                        try std.fmt.allocPrint(allocator, "{s} {s}: {s}", .{ toolStepEmoji(st.tool_name), st.tool_name, st.summary })
+                    else
+                        try std.fmt.allocPrint(allocator, "{s} {s}", .{ toolStepEmoji(st.tool_name), st.tool_name });
+                    try step_lines.append(allocator, line);
+                }
+            }
+            active_line = if (last.summary.len > 0)
+                try std.fmt.allocPrint(allocator, "{s} {s}: {s} · {d}s", .{ toolStepEmoji(last.tool_name), last.tool_name, last.summary, elapsed_sec })
+            else
+                try std.fmt.allocPrint(allocator, "{s} {s} · {d}s", .{ toolStepEmoji(last.tool_name), last.tool_name, elapsed_sec });
+            has_active = true;
+        } else if (self.thinking_buf.items.len > 0) {
+            const snippet = try compactOneLine(allocator, self.thinking_buf.items, 120);
+            defer allocator.free(snippet);
+            active_line = try std.fmt.allocPrint(allocator, "💭 {s} · {d}s", .{ snippet, elapsed_sec });
+            has_active = true;
+        } else if (self.error_buf.items.len > 0) {
+            const snippet = try compactOneLine(allocator, self.error_buf.items, 160);
+            defer allocator.free(snippet);
+            active_line = try std.fmt.allocPrint(allocator, "❌ {s}", .{snippet});
+            has_active = true;
+        } else {
+            active_line = try std.fmt.allocPrint(allocator, "💭 Думаю… · {d}s", .{elapsed_sec});
+            has_active = true;
+        }
+
+        const line_views = try allocator.alloc([]const u8, step_lines.items.len);
+        defer allocator.free(line_views);
+        for (step_lines.items, 0..) |l, idx| line_views[idx] = l;
+
+        return try api.serializeSendRichMessageDraftBlocksBody(
+            allocator,
+            self.chat_id,
+            0,
+            self.draft_id,
+            summary_opt,
+            line_views,
+            active_line,
+            true,
+        );
+    }
+
+    /// Flush throttled draft (`sendRichMessageDraft` on telegram-rich, `sendMessageDraft` otherwise)
+    /// or progress card (`sendRichMessage`/`editMessageRich` or HTML fallback).
     pub fn flush(self: *DraftStream, force: bool) !void {
         if (self.finished) return;
         if (!self.use_draft and !self.use_card) return;
@@ -719,27 +1002,122 @@ pub const DraftStream = struct {
         }
         self.last_flush_ms = now_ms;
 
-        const preview_html = try self.renderPreviewHtml(self.allocator, now_ms);
-        defer self.allocator.free(preview_html);
-        if (preview_html.len == 0) return;
+        if (self.use_draft and self.bot.isRichMode()) {
+            if (try self.buildRichDraftJsonAlloc(self.allocator, now_ms)) |draft_json| {
+                defer self.allocator.free(draft_json);
+                self.bot.client.sendRichMessageDraftJson(draft_json) catch {
+                    self.use_draft = false;
+                    if (self.use_card) {
+                        try self.flushCard(now_ms);
+                    }
+                };
+                return;
+            }
+        }
 
         if (self.use_draft) {
+            const preview_html = try self.renderPreviewHtml(self.allocator, now_ms);
+            defer self.allocator.free(preview_html);
+            if (preview_html.len == 0) return;
+
             self.bot.client.sendMessageDraft(self.chat_id, self.draft_id, preview_html, "HTML") catch {
-                // If sendMessageDraft is unsupported/rejected, degrade cleanly to card edits
                 self.use_draft = false;
                 if (self.use_card) {
-                    try self.flushCard(preview_html);
+                    try self.flushCard(now_ms);
                 }
             };
             return;
         }
 
         if (self.use_card) {
-            try self.flushCard(preview_html);
+            try self.flushCard(now_ms);
         }
     }
 
-    fn flushCard(self: *DraftStream, preview_html: []const u8) !void {
+    fn renderPreviewMarkdown(self: *const DraftStream, allocator: Allocator, now_ms: i64) Allocator.Error![]u8 {
+        const elapsed_sec: i64 = @max(0, @divTrunc(now_ms - self.started_at_ms, 1000));
+        const live_text = std.mem.trim(u8, self.text_buf.items, " \t\r\n");
+        if (live_text.len > 0) {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(allocator);
+            if (try self.formatCompletedToolsDetails(allocator, elapsed_sec)) |details| {
+                defer allocator.free(details);
+                try out.appendSlice(allocator, details);
+                try out.appendSlice(allocator, "\n\n");
+            }
+            try out.appendSlice(allocator, live_text);
+            return out.toOwnedSlice(allocator);
+        }
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+
+        var hdr_buf: [64]u8 = undefined;
+        const hdr = std.fmt.bufPrint(&hdr_buf, "⏳ **Выполняю…** · {d}s", .{elapsed_sec}) catch "⏳ **Выполняю…**";
+        try out.appendSlice(allocator, hdr);
+
+        const start_step = if (self.tool_steps.items.len > 6) self.tool_steps.items.len - 6 else 0;
+        for (self.tool_steps.items[start_step..]) |step| {
+            try out.append(allocator, '\n');
+            try out.appendSlice(allocator, toolStepEmoji(step.tool_name));
+            try out.appendSlice(allocator, " **");
+            try appendEscapedAsterisks(allocator, &out, step.tool_name);
+            try out.appendSlice(allocator, "**");
+            if (step.summary.len > 0) {
+                try out.appendSlice(allocator, " *");
+                try appendEscapedAsterisks(allocator, &out, step.summary);
+                try out.append(allocator, '*');
+            }
+        }
+
+        if (self.thinking_buf.items.len > 0) {
+            const snippet = try compactOneLine(allocator, self.thinking_buf.items, 140);
+            defer allocator.free(snippet);
+            try out.appendSlice(allocator, "\n💭 ");
+            try out.appendSlice(allocator, snippet);
+        }
+
+        if (self.error_buf.items.len > 0) {
+            const err_snip = try compactOneLine(allocator, self.error_buf.items, 160);
+            defer allocator.free(err_snip);
+            try out.appendSlice(allocator, "\n❌ ");
+            try out.appendSlice(allocator, err_snip);
+        }
+
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn flushCard(self: *DraftStream, now_ms: i64) !void {
+        if (self.bot.isRichMode()) {
+            const raw_md = try self.renderPreviewMarkdown(self.allocator, now_ms);
+            defer self.allocator.free(raw_md);
+            if (raw_md.len > 0) {
+                const prepared = try self.bot.prepareRichBody(raw_md);
+                defer self.allocator.free(prepared);
+                var clean = try rich.extractRichLocalMedia(self.allocator, self.bot.io, prepared, "", false);
+                defer clean.deinit(self.allocator);
+                const slice = if (clean.markdown.len > rich.rich_max_message_len)
+                    clean.markdown[clean.markdown.len - rich.rich_max_message_len ..]
+                else
+                    clean.markdown;
+
+                if (self.preview_message_id) |mid| {
+                    if (self.bot.client.editMessageRich(self.chat_id, mid, slice)) |_| {
+                        return;
+                    } else |_| {}
+                } else {
+                    if (self.bot.client.sendRichMessage(self.chat_id, 0, slice, self.reply_to_message_id, true)) |sent_id| {
+                        self.preview_message_id = sent_id;
+                        return;
+                    } else |_| {}
+                }
+            }
+        }
+
+        const preview_html = try self.renderPreviewHtml(self.allocator, now_ms);
+        defer self.allocator.free(preview_html);
+        if (preview_html.len == 0) return;
+
         if (self.preview_message_id) |mid| {
             self.bot.client.editMessageText(self.chat_id, mid, preview_html, "HTML", null) catch {};
         } else {
@@ -891,6 +1269,17 @@ fn toolStepEmoji(tool_name: []const u8) []const u8 {
         std.ascii.eqlIgnoreCase(tool_name, "delegate_task")) return "🤖";
     if (tool_name.len >= 5 and std.ascii.eqlIgnoreCase(tool_name[0..5], "mcp__")) return "🔌";
     return "🔧";
+}
+
+fn appendEscapedAsterisks(allocator: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
+    for (s) |c| {
+        if (c == '*') {
+            // UTF-8 U+2217 MATHEMATICAL ASTERISK OPERATOR so tool args don't break bold/italic
+            try out.appendSlice(allocator, "\xe2\x88\x97");
+        } else {
+            try out.append(allocator, c);
+        }
+    }
 }
 
 fn russianStepWord(n: usize) []const u8 {
@@ -1109,14 +1498,28 @@ test "DraftStream records events, builds progress card HTML, and formats complet
 
     const details_md = (try stream.formatCompletedToolsDetails(alloc, 4)).?;
     defer alloc.free(details_md);
-    try std.testing.expect(std.mem.indexOf(u8, details_md, "<summary>🔧 2 шага · 4s</summary>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, details_md, "<summary>🔧 2 шага (bash, read_file) · 4s</summary>") != null);
     try std.testing.expect(std.mem.indexOf(u8, details_md, "⚡ **bash** *zig test*") != null);
 
-    // Once assistant text arrives, preview switches to rendered live HTML
+    // Bot API 10.5 draft blocks JSON before prose arrives
+    const blocks_json = (try stream.buildRichDraftJsonAlloc(alloc, stream.started_at_ms + 4000)).?;
+    defer alloc.free(blocks_json);
+    try std.testing.expect(std.mem.indexOf(u8, blocks_json, "\"can_stop\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, blocks_json, "\"type\":\"details\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, blocks_json, "\"is_open\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, blocks_json, "\"type\":\"thinking\"") != null);
+
+    // Once assistant text arrives, preview switches to rendered live HTML & rich Markdown draft
     try stream.recordEvent(.{ .kind = .text, .text = "All **tests** passed!" });
     const text_html = try stream.renderPreviewHtml(alloc, stream.started_at_ms + 5000);
     defer alloc.free(text_html);
     try std.testing.expectEqualStrings("All <b>tests</b> passed!", text_html);
+
+    const md_draft_json = (try stream.buildRichDraftJsonAlloc(alloc, stream.started_at_ms + 5000)).?;
+    defer alloc.free(md_draft_json);
+    try std.testing.expect(std.mem.indexOf(u8, md_draft_json, "\"markdown\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_draft_json, "All **tests** passed!") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md_draft_json, "\"can_stop\":true") != null);
 
     // Compile-verify streaming lifecycle methods without touching network
     _ = &DraftStream.pushEvent;
