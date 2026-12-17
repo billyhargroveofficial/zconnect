@@ -4,11 +4,78 @@ const mod = @import("mod.zig");
 
 const max_line_bytes: usize = 16 * 1024 * 1024;
 const max_tool_result_bytes: usize = 800;
+const max_stderr_bytes: usize = 32 * 1024;
 const state_probe_id = "zconnect-state-probe";
+
+const OwnedKeyValue = struct {
+    key: []u8,
+    value: []u8,
+};
+
+pub const OwnedArgv = struct {
+    args: std.ArrayList([]u8) = .empty,
+    views: std.ArrayList([]const u8) = .empty,
+
+    pub fn items(self: *const OwnedArgv) []const []const u8 {
+        return self.views.items;
+    }
+
+    pub fn appendCopy(self: *OwnedArgv, allocator: std.mem.Allocator, s: []const u8) !void {
+        const dup = try allocator.dupe(u8, s);
+        errdefer allocator.free(dup);
+        try self.args.append(allocator, dup);
+        try self.views.append(allocator, dup);
+    }
+
+    pub fn appendOwned(self: *OwnedArgv, allocator: std.mem.Allocator, owned: []u8) !void {
+        errdefer allocator.free(owned);
+        try self.args.append(allocator, owned);
+        try self.views.append(allocator, owned);
+    }
+
+    pub fn deinit(self: *OwnedArgv, allocator: std.mem.Allocator) void {
+        for (self.args.items) |a| allocator.free(a);
+        self.args.deinit(allocator);
+        self.views.deinit(allocator);
+    }
+};
+
+const StderrCollector = struct {
+    io: std.Io,
+    file: std.Io.File,
+    buf: [max_stderr_bytes]u8 = undefined,
+    len: usize = 0,
+
+    fn run(self: *StderrCollector) void {
+        defer self.file.close(self.io);
+        var tmp: [2048]u8 = undefined;
+        var file_reader = self.file.readerStreaming(self.io, &.{});
+        while (true) {
+            const n = file_reader.interface.readSliceShort(&tmp) catch break;
+            if (n == 0) break;
+            if (self.len < self.buf.len) {
+                const space = self.buf.len - self.len;
+                const copy_n = @min(space, n);
+                @memcpy(self.buf[self.len .. self.len + copy_n], tmp[0..copy_n]);
+                self.len += copy_n;
+            }
+        }
+    }
+
+    fn slice(self: *const StderrCollector) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
 
 pub const PiSession = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+
+    rpc: bool = true,
+    cmd: []u8 = &.{},
+    extra_args: std.ArrayList([]u8) = .empty,
+    env_owned: std.ArrayList(OwnedKeyValue) = .empty,
+    env_views: std.ArrayList(types.KeyValue) = .empty,
 
     work_dir: []u8,
     mode: []u8,
@@ -22,6 +89,10 @@ pub const PiSession = struct {
     stdin: ?std.Io.File = null,
     stdin_mutex: std.Io.Mutex = .init,
     reader_thread: ?std.Thread = null,
+
+    active_mutex: std.Io.Mutex = .init,
+    active_child: ?*std.process.Child = null,
+    aborted: std.atomic.Value(bool) = .init(false),
 
     test_write_sink: ?*std.Io.Writer.Allocating = null,
 
@@ -62,6 +133,8 @@ pub const PiSession = struct {
         const self = try allocator.create(PiSession);
         errdefer allocator.destroy(self);
 
+        const cmd_dup = try allocator.dupe(u8, if (cfg.cmd.len > 0) cfg.cmd else "pi");
+        errdefer allocator.free(cmd_dup);
         const work_dir_dup = try allocator.dupe(u8, if (cfg.work_dir.len > 0) cfg.work_dir else ".");
         errdefer allocator.free(work_dir_dup);
         const mode_dup = try allocator.dupe(u8, cfg.mode);
@@ -75,6 +148,8 @@ pub const PiSession = struct {
         self.* = .{
             .allocator = allocator,
             .io = io,
+            .rpc = cfg.rpc,
+            .cmd = cmd_dup,
             .work_dir = work_dir_dup,
             .mode = mode_dup,
             .model = model_dup,
@@ -83,12 +158,38 @@ pub const PiSession = struct {
             .on_event = on_event,
             .thinking_buf = std.Io.Writer.Allocating.init(allocator),
         };
+        errdefer self.freeCollections();
+
+        for (cfg.args) |a| {
+            const dup = try allocator.dupe(u8, a);
+            errdefer allocator.free(dup);
+            try self.extra_args.append(allocator, dup);
+        }
+        for (cfg.env) |kv| {
+            const k = try allocator.dupe(u8, kv.key);
+            errdefer allocator.free(k);
+            const v = try allocator.dupe(u8, kv.value);
+            errdefer allocator.free(v);
+            try self.env_owned.append(allocator, .{ .key = k, .value = v });
+            try self.env_views.append(allocator, .{ .key = k, .value = v });
+        }
+
+        // One-shot JSON mode (`rpc = false`): do NOT spawn a persistent `--mode rpc` process;
+        // each `sendTurn` spawns `pi --mode json -p ...` and reaps it on completion.
+        if (!cfg.rpc) {
+            if (resume_session_id.len > 0) {
+                self.setSessionId(resume_session_id);
+            }
+            self.ready_done = true;
+            self.alive.store(true, .release);
+            return self;
+        }
 
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(allocator);
 
-        try argv.append(allocator, if (cfg.cmd.len > 0) cfg.cmd else "pi");
-        for (cfg.args) |a| {
+        try argv.append(allocator, self.cmd);
+        for (self.extra_args.items) |a| {
             try argv.append(allocator, a);
         }
         try argv.append(allocator, "--mode");
@@ -108,7 +209,7 @@ pub const PiSession = struct {
             try argv.append(allocator, self.thinking);
         }
 
-        var env_map = try mod.buildChildEnv(allocator, cfg.env, "");
+        var env_map = try mod.buildChildEnv(allocator, self.env_views.items, "");
         defer env_map.deinit();
 
         var child = try std.process.spawn(io, .{
@@ -132,7 +233,6 @@ pub const PiSession = struct {
         self.reader_thread = std.Thread.spawn(.{}, readerLoop, .{ self, stdout_file }) catch |err| {
             stdout_file.close(io);
             self.shutdownChild();
-            self.freeOwnedFields();
             return err;
         };
 
@@ -160,18 +260,24 @@ pub const PiSession = struct {
 
     pub fn deinit(self: *PiSession) void {
         self.alive.store(false, .release);
-        self.closeStdin();
-        if (self.child) |*c| {
-            mod.signalChildTerm(c);
-        }
-        self.signalReady();
-        self.signalTurnDone();
+        if (self.rpc) {
+            self.closeStdin();
+            if (self.child) |*c| {
+                mod.signalChildTerm(c);
+            }
+            self.signalReady();
+            self.signalTurnDone();
 
-        if (self.reader_thread) |t| {
-            t.join();
-            self.reader_thread = null;
+            if (self.reader_thread) |t| {
+                t.join();
+                self.reader_thread = null;
+            }
+            self.shutdownChild();
+        } else {
+            self.abort();
+            self.turn_mutex.lockUncancelable(self.io);
+            self.turn_mutex.unlock(self.io);
         }
-        self.shutdownChild();
         self.freeOwnedFields();
         const allocator = self.allocator;
         allocator.destroy(self);
@@ -196,15 +302,29 @@ pub const PiSession = struct {
         }
     }
 
+    fn freeCollections(self: *PiSession) void {
+        const a = self.allocator;
+        for (self.extra_args.items) |arg| a.free(arg);
+        self.extra_args.deinit(a);
+        for (self.env_owned.items) |kv| {
+            a.free(kv.key);
+            a.free(kv.value);
+        }
+        self.env_owned.deinit(a);
+        self.env_views.deinit(a);
+        self.thinking_buf.deinit();
+    }
+
     fn freeOwnedFields(self: *PiSession) void {
         const a = self.allocator;
+        self.freeCollections();
+        if (self.cmd.len > 0) a.free(self.cmd);
         a.free(self.work_dir);
         a.free(self.mode);
         a.free(self.model);
         a.free(self.thinking);
         if (self.last_model.len > 0) a.free(self.last_model);
         if (self.pending_err.len > 0) a.free(self.pending_err);
-        self.thinking_buf.deinit();
     }
 
     pub fn isAlive(self: *const PiSession) bool {
@@ -258,6 +378,7 @@ pub const PiSession = struct {
 
     pub fn sendTurn(self: *PiSession, req: mod.TurnRequest) !void {
         if (!self.isAlive()) return error.SessionClosed;
+        if (!self.rpc) return self.sendTurnJson(req);
 
         self.turn_mutex.lockUncancelable(self.io);
         defer self.turn_mutex.unlock(self.io);
@@ -289,8 +410,160 @@ pub const PiSession = struct {
         self.turn_state_mutex.unlock(self.io);
     }
 
+    fn sendTurnJson(self: *PiSession, req: mod.TurnRequest) !void {
+        self.turn_mutex.lockUncancelable(self.io);
+        defer self.turn_mutex.unlock(self.io);
+
+        self.aborted.store(false, .release);
+        self.clearPendingErr();
+        self.last_tool_use_id_len = 0;
+        self.last_tool_result_id_len = 0;
+
+        const current_sid = self.currentSessionId();
+        const effective_sid = if (current_sid.len > 0) current_sid else req.session_id;
+        const effective_model = if (req.model_override.len > 0) req.model_override else self.model;
+        const effective_thinking = if (req.effort_override.len > 0) req.effort_override else self.thinking;
+
+        var extra_views: std.ArrayList([]const u8) = .empty;
+        defer extra_views.deinit(self.allocator);
+        for (self.extra_args.items) |a| try extra_views.append(self.allocator, a);
+
+        var argv = try buildJsonArgs(
+            self.allocator,
+            self.cmd,
+            extra_views.items,
+            req.prompt,
+            effective_sid,
+            effective_model,
+            effective_thinking,
+            req.images,
+        );
+        defer argv.deinit(self.allocator);
+
+        var env_map = try mod.buildChildEnv(self.allocator, self.env_views.items, "");
+        defer env_map.deinit();
+
+        var child = try std.process.spawn(self.io, .{
+            .argv = argv.items(),
+            .cwd = mod.childCwd(self.work_dir),
+            .environ_map = &env_map,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        });
+
+        const stdout_file = child.stdout.?;
+        const stderr_file = child.stderr.?;
+        child.stdout = null;
+        child.stderr = null;
+
+        self.active_mutex.lockUncancelable(self.io);
+        self.active_child = &child;
+        self.active_mutex.unlock(self.io);
+
+        var stderr_ctx = StderrCollector{
+            .io = self.io,
+            .file = stderr_file,
+        };
+        const stderr_thread = std.Thread.spawn(.{}, StderrCollector.run, .{&stderr_ctx}) catch null;
+        if (stderr_thread == null) {
+            stderr_file.close(self.io);
+        }
+
+        {
+            defer stdout_file.close(self.io);
+            var read_buf: [8192]u8 = undefined;
+            var file_reader = stdout_file.readerStreaming(self.io, &read_buf);
+            var line_buf = std.Io.Writer.Allocating.init(self.allocator);
+            defer line_buf.deinit();
+
+            while (true) {
+                const line = mod.readLineAlloc(&file_reader.interface, &line_buf, max_line_bytes) catch |err| switch (err) {
+                    error.StreamTooLong => continue,
+                    else => break,
+                } orelse break;
+
+                const trimmed = std.mem.trim(u8, line, " \t\r\n");
+                if (trimmed.len == 0) continue;
+                self.handleIncomingLine(trimmed);
+            }
+        }
+
+        if (stderr_thread) |t| t.join();
+
+        self.active_mutex.lockUncancelable(self.io);
+        self.active_child = null;
+        self.active_mutex.unlock(self.io);
+
+        const term = child.wait(self.io) catch |err| {
+            self.flushThinking();
+            self.on_event(self.on_event_ctx, .{
+                .kind = .err,
+                .text = @errorName(err),
+                .session_id = self.currentSessionId(),
+                .is_final = true,
+            });
+            self.on_event(self.on_event_ctx, .{
+                .kind = .done,
+                .session_id = self.currentSessionId(),
+                .is_final = true,
+            });
+            return err;
+        };
+
+        self.flushThinking();
+
+        const exited_ok = switch (term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+
+        if (self.pending_err.len > 0) {
+            const msg = self.pending_err;
+            self.pending_err = &.{};
+            defer self.allocator.free(msg);
+            self.on_event(self.on_event_ctx, .{
+                .kind = .err,
+                .text = msg,
+                .session_id = self.currentSessionId(),
+            });
+        } else if (!exited_ok and !self.aborted.load(.acquire)) {
+            const stderr_msg = std.mem.trim(u8, stderr_ctx.slice(), " \t\r\n");
+            const err_text = if (stderr_msg.len > 0) stderr_msg else "pi process exited with non-zero status";
+            self.on_event(self.on_event_ctx, .{
+                .kind = .err,
+                .text = err_text,
+                .session_id = self.currentSessionId(),
+            });
+        }
+
+        self.state_mutex.lockUncancelable(self.io);
+        const usage = self.last_usage;
+        self.state_mutex.unlock(self.io);
+        const cur_model = self.getEffectiveModelCopy(self.allocator) catch &.{};
+        defer if (cur_model.len > 0) self.allocator.free(cur_model);
+        const eff_model = if (cur_model.len > 0) cur_model else effective_model;
+
+        self.on_event(self.on_event_ctx, .{
+            .kind = .result,
+            .session_id = self.currentSessionId(),
+            .model = eff_model,
+            .effort = effective_thinking,
+            .usage = usage,
+            .is_final = true,
+        });
+        self.on_event(self.on_event_ctx, .{
+            .kind = .done,
+            .session_id = self.currentSessionId(),
+            .model = eff_model,
+            .effort = effective_thinking,
+            .usage = usage,
+            .is_final = true,
+        });
+    }
+
     pub fn steer(self: *PiSession, text: []const u8) !bool {
-        if (!self.isAlive()) return false;
+        if (!self.isAlive() or !self.rpc) return false;
         const cmd_line = try formatSteerCommand(self.allocator, text);
         defer self.allocator.free(cmd_line);
         try self.writeRawLine(cmd_line);
@@ -298,12 +571,22 @@ pub const PiSession = struct {
     }
 
     pub fn abort(self: *PiSession) void {
+        if (!self.rpc) {
+            self.aborted.store(true, .release);
+            self.active_mutex.lockUncancelable(self.io);
+            defer self.active_mutex.unlock(self.io);
+            if (self.active_child) |c| {
+                mod.signalChildTerm(c);
+            }
+            return;
+        }
         if (!self.isAlive()) return;
         self.writeRawLine(formatAbortCommand()) catch {};
     }
 
     pub fn compact(self: *PiSession) !void {
         if (!self.isAlive()) return error.SessionClosed;
+        if (!self.rpc) return error.CompactNotSupported;
 
         self.turn_mutex.lockUncancelable(self.io);
         defer self.turn_mutex.unlock(self.io);
@@ -718,6 +1001,12 @@ pub const PiSession = struct {
             return;
         }
 
+        // In one-shot JSON mode (`rpc = false`), `sendTurnJson` flushes `pending_err`
+        // and emits final `.result` + `.done` after reaping the child process.
+        if (!self.rpc) {
+            return;
+        }
+
         if (self.pending_err.len > 0) {
             const msg = self.pending_err;
             self.pending_err = &.{};
@@ -844,6 +1133,64 @@ pub const PiSession = struct {
             std.mem.eql(u8, self.last_tool_result_id[0..self.last_tool_result_id_len], id);
     }
 };
+
+// ── Pi One-Shot JSON Mode Argv Builder ──────────────────────────────────────
+
+/// Builds argv for one-shot `pi --mode json -p` invocation (`rpc = false`).
+pub fn buildJsonArgs(
+    allocator: std.mem.Allocator,
+    cmd: []const u8,
+    extra_args: []const []const u8,
+    prompt: []const u8,
+    session_id: []const u8,
+    model: []const u8,
+    thinking: []const u8,
+    images: []const []const u8,
+) !OwnedArgv {
+    var argv: OwnedArgv = .{};
+    errdefer argv.deinit(allocator);
+
+    try argv.appendCopy(allocator, if (cmd.len > 0) cmd else "pi");
+    for (extra_args) |a| {
+        try argv.appendCopy(allocator, a);
+    }
+
+    try argv.appendCopy(allocator, "--mode");
+    try argv.appendCopy(allocator, "json");
+    try argv.appendCopy(allocator, "-p");
+
+    if (session_id.len > 0) {
+        if (std.mem.eql(u8, session_id, "__continue__") or std.mem.eql(u8, session_id, "--continue")) {
+            try argv.appendCopy(allocator, "--continue");
+        } else if (std.mem.indexOfAny(u8, session_id, "/\\") != null or std.mem.endsWith(u8, session_id, ".jsonl")) {
+            try argv.appendCopy(allocator, "--session");
+            try argv.appendCopy(allocator, session_id);
+        } else {
+            try argv.appendCopy(allocator, "--session-id");
+            try argv.appendCopy(allocator, session_id);
+        }
+    }
+    if (model.len > 0) {
+        try argv.appendCopy(allocator, "--model");
+        try argv.appendCopy(allocator, model);
+    }
+    if (thinking.len > 0) {
+        try argv.appendCopy(allocator, "--thinking");
+        try argv.appendCopy(allocator, thinking);
+    }
+
+    if (prompt.len > 0 and prompt[0] == '-') {
+        try argv.appendCopy(allocator, "--");
+    }
+    for (images) |img| {
+        if (img.len == 0) continue;
+        const at_path = try std.fmt.allocPrint(allocator, "@{s}", .{img});
+        try argv.appendOwned(allocator, at_path);
+    }
+    try argv.appendCopy(allocator, prompt);
+
+    return argv;
+}
 
 // ── Pi RPC Command Serialization & Extraction Helpers ────────────────────────
 
@@ -1180,5 +1527,135 @@ test "Pi end-to-end subprocess startup probe, sendTurn, steer, and clean deinit"
     try std.testing.expect(saw_thinking);
     try std.testing.expect(saw_text);
     try std.testing.expect(saw_done);
+}
+
+test "Pi rpc=false buildJsonArgs and end-to-end one-shot --mode json subprocess" {
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = std.testing.allocator;
+
+    // 1. Verify buildJsonArgs flag construction (session-id, session path, continue, images, dash prompt)
+    {
+        const imgs = [_][]const u8{"/tmp/shot.png"};
+        var argv1 = try buildJsonArgs(allocator, "pi", &.{}, "hello", "sess-99", "sonnet", "high", &imgs);
+        defer argv1.deinit(allocator);
+        try std.testing.expectEqualStrings("pi", argv1.items()[0]);
+        try std.testing.expectEqualStrings("--mode", argv1.items()[1]);
+        try std.testing.expectEqualStrings("json", argv1.items()[2]);
+        try std.testing.expectEqualStrings("-p", argv1.items()[3]);
+        try std.testing.expectEqualStrings("--session-id", argv1.items()[4]);
+        try std.testing.expectEqualStrings("sess-99", argv1.items()[5]);
+        try std.testing.expectEqualStrings("--model", argv1.items()[6]);
+        try std.testing.expectEqualStrings("sonnet", argv1.items()[7]);
+        try std.testing.expectEqualStrings("--thinking", argv1.items()[8]);
+        try std.testing.expectEqualStrings("high", argv1.items()[9]);
+        try std.testing.expectEqualStrings("@/tmp/shot.png", argv1.items()[10]);
+        try std.testing.expectEqualStrings("hello", argv1.items()[11]);
+
+        var argv2 = try buildJsonArgs(allocator, "pi", &.{}, "-dash-prompt", "/var/pi/s1.jsonl", "", "", &.{});
+        defer argv2.deinit(allocator);
+        try std.testing.expectEqualStrings("--session", argv2.items()[4]);
+        try std.testing.expectEqualStrings("/var/pi/s1.jsonl", argv2.items()[5]);
+        try std.testing.expectEqualStrings("--", argv2.items()[6]);
+        try std.testing.expectEqualStrings("-dash-prompt", argv2.items()[7]);
+
+        var argv3 = try buildJsonArgs(allocator, "pi", &.{}, "next", "__continue__", "", "", &.{});
+        defer argv3.deinit(allocator);
+        try std.testing.expectEqualStrings("--continue", argv3.items()[4]);
+    }
+
+    // 2. End-to-end one-shot `/bin/sh` mock verifying start() spawns nothing, sendTurn() runs per-turn
+    //    `--mode json -p`, parses session/thinking/text/tool/turn_end/agent_end, resumes on turn 2, and emits `.done`.
+    var collector = EventCollector{ .allocator = allocator };
+    defer collector.deinit();
+
+    const mock_script =
+        \\args="$*"
+        \\case "$args" in
+        \\  *"--mode json -p"*) ;;
+        \\  *) echo "missing --mode json -p: $args" >&2; exit 2 ;;
+        \\esac
+        \\case "$args" in
+        \\  *"--session-id pi-json-42"*)
+        \\    printf '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"turn2-resumed"}}\n'
+        \\    printf '{"type":"agent_end","willRetry":false,"messages":[{"role":"assistant","model":"glm-5","usage":{"input":200,"output":40}}]}\n'
+        \\    ;;
+        \\  *)
+        \\    printf '{"type":"session","id":"pi-json-42"}\n'
+        \\    printf '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"pondering"}}\n'
+        \\    printf '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hello from json mode"}}\n'
+        \\    printf '{"type":"tool_execution_start","toolCallId":"tc_1","toolName":"bash","args":{"command":"echo hi"}}\n'
+        \\    printf '{"type":"tool_execution_end","toolCallId":"tc_1","toolName":"bash","result":{"content":[{"type":"text","text":"hi"}]}}\n'
+        \\    printf '{"type":"turn_end","message":{"role":"assistant","model":"glm-5","usage":{"input":100,"output":25}}}\n'
+        \\    printf '{"type":"agent_end","willRetry":false,"messages":[{"role":"assistant","model":"glm-5","usage":{"input":120,"output":30}}]}\n'
+        \\    ;;
+        \\esac
+    ;
+
+    const args = [_][]const u8{ "-c", mock_script, "--" };
+    const sess = try PiSession.start(
+        allocator,
+        std.testing.io,
+        .{
+            .kind = .pi,
+            .cmd = "/bin/sh",
+            .args = &args,
+            .work_dir = ".",
+            .model = "glm-5",
+            .thinking = "medium",
+            .mode = "yolo",
+            .rpc = false,
+        },
+        "",
+        @ptrCast(&collector),
+        EventCollector.callback,
+    );
+    defer sess.deinit();
+
+    // rpc=false must NOT spawn a persistent process on start()
+    try std.testing.expect(sess.isAlive());
+    try std.testing.expect(sess.child == null);
+    try std.testing.expect(sess.reader_thread == null);
+    try std.testing.expect(!try sess.steer("ignored in json mode"));
+
+    // Turn 1
+    try sess.sendTurn(.{ .prompt = "first question" });
+    try std.testing.expectEqualStrings("pi-json-42", sess.currentSessionId());
+
+    var saw_sid = false;
+    var saw_thinking = false;
+    var saw_text1 = false;
+    var saw_tool_use = false;
+    var saw_tool_res = false;
+    var done_count: usize = 0;
+    for (collector.events.items) |ev| {
+        if (ev.kind == .session_id and std.mem.eql(u8, ev.session_id, "pi-json-42")) saw_sid = true;
+        if (ev.kind == .thinking and std.mem.eql(u8, ev.text, "pondering")) saw_thinking = true;
+        if (ev.kind == .text and std.mem.eql(u8, ev.text, "hello from json mode")) saw_text1 = true;
+        if (ev.kind == .tool_use and std.mem.eql(u8, ev.tool_name, "bash")) saw_tool_use = true;
+        if (ev.kind == .tool_result and std.mem.eql(u8, ev.text, "hi")) saw_tool_res = true;
+        if (ev.kind == .done) {
+            done_count += 1;
+            try std.testing.expect(ev.is_final);
+            try std.testing.expectEqual(@as(u64, 120), ev.usage.input_tokens);
+            try std.testing.expectEqual(@as(u64, 30), ev.usage.output_tokens);
+        }
+    }
+    try std.testing.expect(saw_sid);
+    try std.testing.expect(saw_thinking);
+    try std.testing.expect(saw_text1);
+    try std.testing.expect(saw_tool_use);
+    try std.testing.expect(saw_tool_res);
+    try std.testing.expectEqual(@as(usize, 1), done_count);
+
+    // Turn 2 must automatically pass `--session-id pi-json-42`
+    try sess.sendTurn(.{ .prompt = "follow up" });
+    var saw_text2 = false;
+    var done_count_after: usize = 0;
+    for (collector.events.items) |ev| {
+        if (ev.kind == .text and std.mem.eql(u8, ev.text, "turn2-resumed")) saw_text2 = true;
+        if (ev.kind == .done) done_count_after += 1;
+    }
+    try std.testing.expect(saw_text2);
+    try std.testing.expectEqual(@as(usize, 2), done_count_after);
 }
 

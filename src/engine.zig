@@ -34,6 +34,17 @@ pub fn isAdmin(cfg: types.ProjectConfig, user_id: i64) bool {
     return telegram.chatlog.isAllowedId(cfg.admin_from, user_id);
 }
 
+/// Returns `true` when `session_key` is pinned in `cfg.keep_alive_sessions` so
+/// neither LRU eviction nor idle session reaping closes its live agent session.
+pub fn isKeepAliveSession(cfg: types.ProjectConfig, session_key: []const u8) bool {
+    if (session_key.len == 0) return false;
+    for (cfg.keep_alive_sessions) |raw| {
+        const entry = std.mem.trim(u8, raw, " \t\r\n");
+        if (entry.len > 0 and std.mem.eql(u8, entry, session_key)) return true;
+    }
+    return false;
+}
+
 /// Resolves the effective `RoleConfig` for `user_id`:
 /// 1. Exact `user_id` match in any configured role's `user_ids`.
 /// 2. If user matches `admin_from`, looks for a role named `"admin"` (or returns `null` so member restrictions do not block admins).
@@ -1431,9 +1442,9 @@ pub const Engine = struct {
         // 3. Start Idle session reaper thread
         self.reaper_thread = try std.Thread.spawn(.{}, idleReaperLoop, .{self});
 
-        // 4. Start Telegram polling thread per project with non-empty token
+        // 4. Start Telegram polling thread per project with non-empty token or receiver_socket
         for (self.projects.items) |proj| {
-            if (proj.config.telegram.token.len == 0) continue;
+            if (proj.config.telegram.token.len == 0 and proj.config.telegram.receiver_socket.len == 0) continue;
             const t = try std.Thread.spawn(.{}, projectPollLoop, .{proj});
             try self.poll_threads.append(self.allocator, t);
         }
@@ -1598,7 +1609,7 @@ pub const Engine = struct {
                     if (st.agent_session) |s| {
                         if (s.isAlive()) {
                             live_count += 1;
-                            if (!st.busy and st.last_used_ms < oldest_ms) {
+                            if (!st.busy and !isKeepAliveSession(proj.config, st.session_key) and st.last_used_ms < oldest_ms) {
                                 oldest_ms = st.last_used_ms;
                                 victim = st;
                             }
@@ -1654,7 +1665,8 @@ pub const Engine = struct {
                 if (!st.busy) {
                     if (st.agent_session) |sess| {
                         const idle_ms = now_ms - st.last_used_ms;
-                        if (timeout_ms > 0 and idle_ms >= timeout_ms) {
+                        const keep_alive = isKeepAliveSession(proj.config, st.session_key);
+                        if (timeout_ms > 0 and !keep_alive and idle_ms >= timeout_ms) {
                             st.agent_session = null;
                             to_close.append(self.allocator, sess) catch {
                                 st.agent_session = sess;
@@ -2320,4 +2332,65 @@ test "Engine end-to-end mock agent turn with silent NO_REPLY and session persist
     try std.testing.expectEqual(@as(usize, 2), rec.history.len);
     try std.testing.expectEqualStrings("ping", rec.history[0].content);
     try std.testing.expectEqualStrings("NO_REPLY", rec.history[1].content);
+}
+
+test "keep_alive_sessions exempts pinned sessions from both LRU eviction and idle reaping" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const abs_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(abs_dir);
+
+    const keep_alive = [_][]const u8{"wife"};
+    const projects = [_]types.ProjectConfig{
+        .{
+            .name = "home",
+            .agent_session_idle_timeout_mins = 1,
+            .keep_alive_sessions = &keep_alive,
+            .agent = .{
+                .kind = .codex,
+                .work_dir = abs_dir,
+            },
+            .telegram = .{ .token = "" },
+        },
+    };
+
+    const engine = try Engine.init(alloc, io, .{
+        .data_dir = abs_dir,
+        .max_live_sessions = 2,
+        .projects = &projects,
+    }, abs_dir);
+    defer engine.deinit();
+
+    const proj = engine.findProject("home").?;
+    const st_wife = try proj.getOrCreateSessionState("wife");
+    const st_guest = try proj.getOrCreateSessionState("telegram:100:200");
+
+    // Start lightweight one-shot codex sessions (no subprocess spawned on start(), isAlive() == true)
+    _ = try engine.acquireAgentSession(proj, st_wife);
+    _ = try engine.acquireAgentSession(proj, st_guest);
+
+    // Make `wife` strictly OLDER than `st_guest`, then trigger LRU eviction (cap=2, live=2 -> must evict 1)
+    st_wife.last_used_ms = 1_000;
+    st_guest.last_used_ms = 2_000;
+    engine.evictLruIfNeeded();
+
+    // `st_guest` must be evicted while older pinned `wife` stays alive
+    try std.testing.expect(st_guest.agent_session == null);
+    try std.testing.expect(st_wife.agent_session != null);
+    try std.testing.expect(st_wife.agent_session.?.isAlive());
+
+    // Re-acquire `st_guest`, age both past idle timeout (1 min), and run idle reaper
+    _ = try engine.acquireAgentSession(proj, st_guest);
+    st_wife.last_used_ms = 1_000;
+    st_guest.last_used_ms = 1_000;
+    engine.reapIdleSessionsOnce(1_000 + 5 * 60 * 1000);
+
+    // `st_guest` must be reaped while pinned `wife` remains alive
+    try std.testing.expect(st_guest.agent_session == null);
+    try std.testing.expect(st_wife.agent_session != null);
+    try std.testing.expect(st_wife.agent_session.?.isAlive());
 }

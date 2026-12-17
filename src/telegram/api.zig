@@ -761,6 +761,206 @@ fn guessMimeType(path: []const u8) []const u8 {
 }
 
 // ============================================================================
+// Unix Domain Socket Dual-Transport Helpers (receiver_socket)
+// ============================================================================
+
+pub const UdsHttpResponse = struct {
+    status_code: u16,
+    body: []u8,
+
+    pub fn deinit(self: *UdsHttpResponse, allocator: Allocator) void {
+        allocator.free(self.body);
+        self.body = &.{};
+    }
+};
+
+fn urlEncodeAppend(allocator: Allocator, out: *std.ArrayList(u8), input: []const u8) Allocator.Error!void {
+    const hex = "0123456789ABCDEF";
+    for (input) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~') {
+            try out.append(allocator, c);
+        } else {
+            try out.append(allocator, '%');
+            try out.append(allocator, hex[c >> 4]);
+            try out.append(allocator, hex[c & 0x0F]);
+        }
+    }
+}
+
+/// Convert a top-level JSON object payload into `application/x-www-form-urlencoded`
+/// for the dual-transport Unix socket gateway (`request.form()`).
+/// Strings are encoded raw, numbers/booleans are stringified, and nested objects/arrays
+/// are serialized as compact JSON string values before URL-encoding.
+pub fn jsonObjectToFormUrlEncoded(allocator: Allocator, json_body: []const u8) ![]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_body, .{}) catch
+        return ApiError.InvalidResponse;
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return ApiError.InvalidResponse;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var first = true;
+    var it = parsed.value.object.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* == .null) continue;
+
+        if (!first) try out.append(allocator, '&');
+        first = false;
+
+        try urlEncodeAppend(allocator, &out, entry.key_ptr.*);
+        try out.append(allocator, '=');
+
+        switch (entry.value_ptr.*) {
+            .null => unreachable,
+            .string => |s| try urlEncodeAppend(allocator, &out, s),
+            .bool => |b| try out.appendSlice(allocator, if (b) "true" else "false"),
+            .integer => |n| {
+                var buf: [32]u8 = undefined;
+                const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable;
+                try out.appendSlice(allocator, s);
+            },
+            .float => |f| {
+                var buf: [64]u8 = undefined;
+                const s = std.fmt.bufPrint(&buf, "{d}", .{f}) catch unreachable;
+                try urlEncodeAppend(allocator, &out, s);
+            },
+            .number_string => |s| try urlEncodeAppend(allocator, &out, s),
+            .object, .array => {
+                const nested_json = try std.json.Stringify.valueAlloc(
+                    allocator,
+                    entry.value_ptr.*,
+                    .{ .whitespace = .minified },
+                );
+                defer allocator.free(nested_json);
+                try urlEncodeAppend(allocator, &out, nested_json);
+            },
+        }
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+fn readChunkedBody(
+    allocator: Allocator,
+    r: *Io.Reader,
+    max_bytes: usize,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    while (true) {
+        const size_line_raw = (try r.takeDelimiter('\n')) orelse return ApiError.InvalidResponse;
+        const size_line_cr = std.mem.trimEnd(u8, size_line_raw, "\r");
+        const semi = std.mem.indexOfScalar(u8, size_line_cr, ';') orelse size_line_cr.len;
+        const hex_str = std.mem.trim(u8, size_line_cr[0..semi], " \t");
+        const chunk_size = std.fmt.parseInt(usize, hex_str, 16) catch return ApiError.InvalidResponse;
+
+        if (chunk_size == 0) {
+            // Drain optional trailer headers until empty line
+            while (true) {
+                const trailer_raw = (r.takeDelimiter('\n') catch null) orelse break;
+                const trailer = std.mem.trimEnd(u8, trailer_raw, "\r");
+                if (trailer.len == 0) break;
+            }
+            break;
+        }
+
+        if (out.items.len + chunk_size > max_bytes) return ApiError.FileTooLarge;
+        const old_len = out.items.len;
+        try out.resize(allocator, old_len + chunk_size);
+        try r.readSliceAll(out.items[old_len .. old_len + chunk_size]);
+
+        // Consume trailing CRLF after chunk payload
+        _ = (try r.takeDelimiter('\n')) orelse return ApiError.InvalidResponse;
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+fn udsHttpRequest(
+    allocator: Allocator,
+    io: Io,
+    sock_path: []const u8,
+    http_method: []const u8,
+    target: []const u8,
+    content_type: ?[]const u8,
+    payload: []const u8,
+    max_resp_bytes: usize,
+) !UdsHttpResponse {
+    const addr = try Io.net.UnixAddress.init(sock_path);
+    const stream = try addr.connect(io);
+    defer stream.close(io);
+
+    var write_buf: [4096]u8 = undefined;
+    var s_writer = stream.writer(io, &write_buf);
+    const w = &s_writer.interface;
+
+    if (content_type) |ct| {
+        try w.print(
+            "{s} {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{ http_method, target, ct, payload.len },
+        );
+        if (payload.len > 0) {
+            try w.writeAll(payload);
+        }
+    } else {
+        try w.print(
+            "{s} {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            .{ http_method, target },
+        );
+    }
+    try w.flush();
+
+    var read_buf: [8192]u8 = undefined;
+    var s_reader = stream.reader(io, &read_buf);
+    const r = &s_reader.interface;
+
+    const status_line_raw = (try r.takeDelimiter('\n')) orelse return ApiError.InvalidResponse;
+    const status_line = std.mem.trimEnd(u8, status_line_raw, "\r");
+    var sit = std.mem.tokenizeScalar(u8, status_line, ' ');
+    _ = sit.next() orelse return ApiError.InvalidResponse;
+    const code_str = sit.next() orelse return ApiError.InvalidResponse;
+    const status_code = std.fmt.parseInt(u16, code_str, 10) catch return ApiError.InvalidResponse;
+
+    var content_length: ?usize = null;
+    var is_chunked = false;
+    while (true) {
+        const line_raw = (try r.takeDelimiter('\n')) orelse break;
+        const line = std.mem.trimEnd(u8, line_raw, "\r");
+        if (line.len == 0) break;
+
+        if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+            const name = std.mem.trim(u8, line[0..colon], " \t");
+            const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
+                content_length = std.fmt.parseInt(usize, val, 10) catch return ApiError.InvalidResponse;
+            } else if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) {
+                if (containsIgnoreCase(val, "chunked")) {
+                    is_chunked = true;
+                }
+            }
+        }
+    }
+
+    const resp_body: []u8 = if (is_chunked)
+        try readChunkedBody(allocator, r, max_resp_bytes)
+    else if (content_length) |clen| blk: {
+        if (clen > max_resp_bytes) return ApiError.FileTooLarge;
+        const buf = try allocator.alloc(u8, clen);
+        errdefer allocator.free(buf);
+        if (clen > 0) try r.readSliceAll(buf);
+        break :blk buf;
+    } else try r.allocRemaining(allocator, .limited(max_resp_bytes));
+
+    return .{
+        .status_code = status_code,
+        .body = resp_body,
+    };
+}
+
+// ============================================================================
 // Telegram Bot API 10.5 HTTP Client
 // ============================================================================
 
@@ -770,14 +970,32 @@ pub const Client = struct {
     http_client: std.http.Client,
     token: []u8,
     api_base: []u8,
+    receiver_socket: []u8,
     max_retries: u8 = 3,
 
     pub fn init(allocator: Allocator, io: Io, token: []const u8, api_base: []const u8) !Client {
+        return initWithReceiverSocket(allocator, io, token, api_base, "");
+    }
+
+    pub fn initWithReceiverSocket(
+        allocator: Allocator,
+        io: Io,
+        token: []const u8,
+        api_base: []const u8,
+        receiver_socket: []const u8,
+    ) !Client {
         const clean_base = std.mem.trimEnd(
             u8,
             if (api_base.len > 0) api_base else default_api_base,
             "/",
         );
+        const owned_token = try allocator.dupe(u8, token);
+        errdefer allocator.free(owned_token);
+        const owned_base = try allocator.dupe(u8, clean_base);
+        errdefer allocator.free(owned_base);
+        const owned_sock = try allocator.dupe(u8, std.mem.trim(u8, receiver_socket, " \t\r\n"));
+        errdefer allocator.free(owned_sock);
+
         return .{
             .allocator = allocator,
             .io = io,
@@ -785,15 +1003,23 @@ pub const Client = struct {
                 .allocator = allocator,
                 .io = io,
             },
-            .token = try allocator.dupe(u8, token),
-            .api_base = try allocator.dupe(u8, clean_base),
+            .token = owned_token,
+            .api_base = owned_base,
+            .receiver_socket = owned_sock,
         };
+    }
+
+    pub fn setReceiverSocket(self: *Client, path: []const u8) Allocator.Error!void {
+        const dup = try self.allocator.dupe(u8, std.mem.trim(u8, path, " \t\r\n"));
+        self.allocator.free(self.receiver_socket);
+        self.receiver_socket = dup;
     }
 
     pub fn deinit(self: *Client) void {
         self.http_client.deinit();
         self.allocator.free(self.token);
         self.allocator.free(self.api_base);
+        self.allocator.free(self.receiver_socket);
         self.* = undefined;
     }
 
@@ -865,7 +1091,78 @@ pub const Client = struct {
         }
     }
 
+    /// Attempt `POST /call/<method>` over the configured `receiver_socket` Unix domain socket.
+    /// Returns:
+    /// - owned JSON response body on 200 (or Telegram API error envelope),
+    /// - `null` when HTTP 421 is returned or when a non-`getUpdates` request cannot reach the socket
+    ///   (signalling the caller to fall back to the official Telegram Bot API),
+    /// - error when `getUpdates` fails to reach the Unix socket (so we NEVER race with the gateway
+    ///   by falling back to official `getUpdates`).
+    pub fn tryPostUnixSocket(
+        self: *Client,
+        method: []const u8,
+        content_type: []const u8,
+        payload: []const u8,
+    ) !?[]u8 {
+        if (self.receiver_socket.len == 0) return null;
+
+        const is_get_updates = std.mem.eql(u8, method, "getUpdates");
+        const target = try std.fmt.allocPrint(self.allocator, "/call/{s}", .{method});
+        defer self.allocator.free(target);
+
+        var attempt: u8 = 0;
+        while (true) {
+            if (udsHttpRequest(
+                self.allocator,
+                self.io,
+                self.receiver_socket,
+                "POST",
+                target,
+                content_type,
+                payload,
+                16 * 1024 * 1024,
+            )) |resp| {
+                if (resp.status_code == 421) {
+                    self.allocator.free(resp.body);
+                    return null;
+                }
+
+                if (resp.status_code == 429) {
+                    const retry_sec = parseRetryAfter(self.allocator, resp.body) orelse (@as(u32, 1) << @min(attempt, 4));
+                    self.allocator.free(resp.body);
+                    if (attempt >= self.max_retries) return ApiError.TelegramRateLimited;
+                    attempt += 1;
+                    self.io.sleep(Io.Duration.fromSeconds(@intCast(retry_sec)), .awake) catch {};
+                    continue;
+                }
+
+                if (resp.status_code >= 500 and resp.status_code < 600 and attempt < self.max_retries) {
+                    self.allocator.free(resp.body);
+                    const wait_sec: i64 = @as(i64, 1) << @min(attempt, 4);
+                    attempt += 1;
+                    self.io.sleep(Io.Duration.fromSeconds(wait_sec), .awake) catch {};
+                    continue;
+                }
+
+                return resp.body;
+            } else |err| {
+                if (!is_get_updates) return null;
+                if (attempt >= self.max_retries) return err;
+                const wait_sec: i64 = @as(i64, 1) << @min(attempt, 4);
+                attempt += 1;
+                self.io.sleep(Io.Duration.fromSeconds(wait_sec), .awake) catch {};
+            }
+        }
+    }
+
     fn postJson(self: *Client, method: []const u8, json_body: []const u8) ![]u8 {
+        if (self.receiver_socket.len > 0) {
+            const form_body = try jsonObjectToFormUrlEncoded(self.allocator, json_body);
+            defer self.allocator.free(form_body);
+            if (try self.tryPostUnixSocket(method, "application/x-www-form-urlencoded", form_body)) |resp| {
+                return resp;
+            }
+        }
         return self.postWithRetry(method, "application/json", json_body);
     }
 
@@ -1056,7 +1353,14 @@ pub const Client = struct {
         const ct = try mb.contentTypeAlloc();
         defer self.allocator.free(ct);
 
-        const resp_body = try self.postWithRetry(method, ct, body);
+        const resp_body = blk: {
+            if (self.receiver_socket.len > 0) {
+                if (try self.tryPostUnixSocket(method, ct, body)) |resp| {
+                    break :blk resp;
+                }
+            }
+            break :blk try self.postWithRetry(method, ct, body);
+        };
         defer self.allocator.free(resp_body);
 
         const meta = inspectApiEnvelope(self.allocator, resp_body);
@@ -1127,7 +1431,42 @@ pub const Client = struct {
     }
 
     /// Download a remote Telegram `file_path` to local `dest_path`.
+    /// When `receiver_socket` is configured, tries `GET /file/<file_path>` over Unix socket first
+    /// and falls back to official Telegram Bot API on HTTP 421, non-200, or transport errors.
     pub fn downloadFile(self: *Client, file_path: []const u8, dest_path: []const u8) !void {
+        const clean_path = std.mem.trimStart(u8, file_path, "/");
+
+        if (self.receiver_socket.len > 0) {
+            const target = try std.fmt.allocPrint(self.allocator, "/file/{s}", .{clean_path});
+            defer self.allocator.free(target);
+
+            if (udsHttpRequest(
+                self.allocator,
+                self.io,
+                self.receiver_socket,
+                "GET",
+                target,
+                null,
+                "",
+                64 * 1024 * 1024,
+            )) |resp_val| {
+                var resp = resp_val;
+                defer resp.deinit(self.allocator);
+                if (resp.status_code == 200) {
+                    if (std.fs.path.dirname(dest_path)) |parent| {
+                        if (parent.len > 0) {
+                            try Io.Dir.cwd().createDirPath(self.io, parent);
+                        }
+                    }
+                    try Io.Dir.cwd().writeFile(self.io, .{
+                        .sub_path = dest_path,
+                        .data = resp.body,
+                    });
+                    return;
+                }
+            } else |_| {}
+        }
+
         if (self.token.len == 0) return ApiError.EmptyToken;
         const url = try self.buildFileUrl(file_path);
         defer self.allocator.free(url);
@@ -1425,4 +1764,197 @@ test "Client init/deinit and compile-time method verification" {
     _ = &Client.sendMessage;
     _ = &Client.sendPhotoMultipart;
     _ = &Client.sendDocumentMultipart;
+}
+
+test "receiver_socket dual-transport Unix socket: POST /call/<method>, form-urlencoded, 421 fallback, and GET /file/" {
+    if (@import("builtin").os.tag == .windows) return;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Direct unit check of jsonObjectToFormUrlEncoded (strings, ints, bools, nested object/array)
+    {
+        const sample_json =
+            \\{"chat_id":12345,"text":"hi & bye!","disable_notification":true,"reply_parameters":{"message_id":99,"allow_sending_without_reply":true},"tags":["a","b"]}
+        ;
+        const form = try jsonObjectToFormUrlEncoded(alloc, sample_json);
+        defer alloc.free(form);
+
+        try std.testing.expect(std.mem.indexOf(u8, form, "chat_id=12345") != null);
+        try std.testing.expect(std.mem.indexOf(u8, form, "text=hi%20%26%20bye%21") != null);
+        try std.testing.expect(std.mem.indexOf(u8, form, "disable_notification=true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, form, "reply_parameters=%7B%22message_id%22%3A99%2C%22allow_sending_without_reply%22%3Atrue%7D") != null);
+        try std.testing.expect(std.mem.indexOf(u8, form, "tags=%5B%22a%22%2C%22b%22%5D") != null);
+    }
+
+    // 2. Spin up a real temp Unix domain socket mock gateway
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const abs_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(abs_dir);
+
+    const sock_path = try std.fs.path.join(alloc, &.{ abs_dir, "tg-gw.sock" });
+    defer alloc.free(sock_path);
+
+    const addr = try Io.net.UnixAddress.init(sock_path);
+    var net_server = try addr.listen(io, .{});
+    defer {
+        net_server.deinit(io);
+        Io.Dir.cwd().deleteFile(io, sock_path) catch {};
+    }
+
+    const MockGateway = struct {
+        io: Io,
+        server: *Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        mutex: Io.Mutex = .init,
+        saw_send_ct_form: bool = false,
+        saw_send_form_body: bool = false,
+
+        fn serve(self: *@This()) void {
+            while (!self.stopping.load(.acquire)) {
+                var stream = self.server.accept(self.io) catch break;
+                defer stream.close(self.io);
+                if (self.stopping.load(.acquire)) break;
+                self.handle(&stream) catch {};
+            }
+        }
+
+        fn handle(self: *@This(), stream: *Io.net.Stream) !void {
+            var rbuf: [4096]u8 = undefined;
+            var sr = stream.reader(self.io, &rbuf);
+            const r = &sr.interface;
+
+            var wbuf: [4096]u8 = undefined;
+            var sw = stream.writer(self.io, &wbuf);
+            const w = &sw.interface;
+
+            const req_line_raw = (try r.takeDelimiter('\n')) orelse return;
+            const req_line = std.mem.trimEnd(u8, req_line_raw, "\r");
+            var parts = std.mem.tokenizeScalar(u8, req_line, ' ');
+            const http_method = parts.next() orelse return;
+            const target = parts.next() orelse return;
+
+            var content_length: usize = 0;
+            var is_form_ct = false;
+            while (true) {
+                const h_raw = (try r.takeDelimiter('\n')) orelse break;
+                const h = std.mem.trimEnd(u8, h_raw, "\r");
+                if (h.len == 0) break;
+                if (std.mem.indexOfScalar(u8, h, ':')) |colon| {
+                    const name = std.mem.trim(u8, h[0..colon], " \t");
+                    const val = std.mem.trim(u8, h[colon + 1 ..], " \t");
+                    if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
+                        content_length = std.fmt.parseInt(usize, val, 10) catch 0;
+                    } else if (std.ascii.eqlIgnoreCase(name, "Content-Type")) {
+                        if (containsIgnoreCase(val, "application/x-www-form-urlencoded")) {
+                            is_form_ct = true;
+                        }
+                    }
+                }
+            }
+
+            var body_buf: [2048]u8 = undefined;
+            const body_len = @min(content_length, body_buf.len);
+            if (body_len > 0) try r.readSliceAll(body_buf[0..body_len]);
+            const body = body_buf[0..body_len];
+
+            if (std.mem.eql(u8, http_method, "POST") and std.mem.eql(u8, target, "/call/getMe")) {
+                const resp = "{\"ok\":true,\"result\":{\"id\":1,\"username\":\"gwbot\",\"first_name\":\"GW\"}}";
+                try w.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ resp.len, resp });
+                try w.flush();
+                return;
+            }
+
+            if (std.mem.eql(u8, http_method, "POST") and std.mem.eql(u8, target, "/call/sendMessage")) {
+                self.mutex.lockUncancelable(self.io);
+                self.saw_send_ct_form = is_form_ct;
+                self.saw_send_form_body = (std.mem.indexOf(u8, body, "chat_id=42") != null) and
+                    (std.mem.indexOf(u8, body, "text=hello%20%26%20world") != null) and
+                    (std.mem.indexOf(u8, body, "parse_mode=HTML") != null);
+                self.mutex.unlock(self.io);
+
+                const resp = "{\"ok\":true,\"result\":{\"message_id\":777}}";
+                try w.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ resp.len, resp });
+                try w.flush();
+                return;
+            }
+
+            if (std.mem.eql(u8, http_method, "POST") and std.mem.eql(u8, target, "/call/sendChatAction")) {
+                const resp = "{\"ok\":false,\"error_code\":421,\"description\":\"use official api\"}";
+                try w.print("HTTP/1.1 421 Misdirected Request\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ resp.len, resp });
+                try w.flush();
+                return;
+            }
+
+            if (std.mem.eql(u8, http_method, "GET") and std.mem.eql(u8, target, "/file/photos/demo.bin")) {
+                const data = "UDS_FILE_BYTES_123";
+                try w.print("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ data.len, data });
+                try w.flush();
+                return;
+            }
+
+            try w.writeAll("HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            try w.flush();
+        }
+    };
+
+    var gw: MockGateway = .{ .io = io, .server = &net_server };
+    const server_thread = try std.Thread.spawn(.{}, MockGateway.serve, .{&gw});
+    defer {
+        gw.stopping.store(true, .release);
+        if (Io.net.UnixAddress.init(sock_path)) |a| {
+            if (a.connect(io)) |s| s.close(io) else |_| {}
+        } else |_| {}
+        server_thread.join();
+    }
+
+    // Empty token ensures any accidental official-API call fails immediately with EmptyToken (no live network).
+    var client = try Client.initWithReceiverSocket(alloc, io, "", "http://127.0.0.1:1", sock_path);
+    defer client.deinit();
+    client.max_retries = 0;
+
+    // A. POST /call/getMe -> 200 JSON parsed into BotInfo
+    var info = try client.getMe();
+    defer info.deinit(alloc);
+    try std.testing.expectEqual(@as(i64, 1), info.id);
+    try std.testing.expectEqualStrings("gwbot", info.username);
+    try std.testing.expectEqualStrings("GW", info.first_name);
+
+    // B. POST /call/sendMessage -> verifies JSON->application/x-www-form-urlencoded conversion on the wire
+    const mid = try client.sendMessage(42, "hello & world", "HTML", null, false, null);
+    try std.testing.expectEqual(@as(i64, 777), mid);
+    gw.mutex.lockUncancelable(io);
+    const ct_ok = gw.saw_send_ct_form;
+    const body_ok = gw.saw_send_form_body;
+    gw.mutex.unlock(io);
+    try std.testing.expect(ct_ok);
+    try std.testing.expect(body_ok);
+
+    // C. HTTP 421 detection: tryPostUnixSocket returns null, and sendChatAction falls back to official API (EmptyToken)
+    const uds_421 = try client.tryPostUnixSocket("sendChatAction", "application/x-www-form-urlencoded", "chat_id=42&action=typing");
+    try std.testing.expect(uds_421 == null);
+    try std.testing.expectError(ApiError.EmptyToken, client.sendChatAction(42, "typing"));
+
+    // D. GET /file/<file_path> downloads over UDS; 421 falls back to official API (EmptyToken)
+    const dest_file = try std.fs.path.join(alloc, &.{ abs_dir, "dl", "demo.bin" });
+    defer alloc.free(dest_file);
+    try client.downloadFile("photos/demo.bin", dest_file);
+    const downloaded = try Io.Dir.cwd().readFileAlloc(io, dest_file, alloc, .limited(1024));
+    defer alloc.free(downloaded);
+    try std.testing.expectEqualStrings("UDS_FILE_BYTES_123", downloaded);
+    try std.testing.expectError(ApiError.EmptyToken, client.downloadFile("photos/missing.bin", dest_file));
+
+    // E. Unreachable receiver_socket: getUpdates MUST NOT fall back to official API (must NOT return EmptyToken)
+    const dead_sock = try std.fs.path.join(alloc, &.{ abs_dir, "missing.sock" });
+    defer alloc.free(dead_sock);
+    try client.setReceiverSocket(dead_sock);
+    if (client.getUpdates(0, 1)) |res_val| {
+        var res = res_val;
+        res.deinit();
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expect(err != ApiError.EmptyToken);
+    }
 }

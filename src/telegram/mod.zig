@@ -37,7 +37,13 @@ pub const TelegramBot = struct {
         config: types.TelegramPlatformConfig,
         data_dir: []const u8,
     ) !TelegramBot {
-        var client = try api.Client.init(allocator, io, config.token, config.api_base);
+        var client = try api.Client.initWithReceiverSocket(
+            allocator,
+            io,
+            config.token,
+            config.api_base,
+            config.receiver_socket,
+        );
         errdefer client.deinit();
 
         const owned_data_dir = try allocator.dupe(u8, data_dir);

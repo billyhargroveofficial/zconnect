@@ -85,6 +85,7 @@ pub const TelegramPlatformConfig = struct {
     ignore_file: []const u8 = "",
     ignore_exempt: []const u8 = "",
     reply_from: []const u8 = "",
+    receiver_socket: []const u8 = "",
 };
 
 pub const ProjectConfig = struct {
@@ -101,6 +102,7 @@ pub const ProjectConfig = struct {
     steer_mid_turn: bool = true,
     batch_queued: bool = true,
     disabled_commands: []const []const u8 = &.{},
+    keep_alive_sessions: []const []const u8 = &.{},
     default_role: []const u8 = "member",
     roles: []const RoleConfig = &.{},
     display: DisplayConfig = .{},

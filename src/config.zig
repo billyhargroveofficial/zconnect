@@ -65,6 +65,7 @@ pub fn freeConfig(allocator: std.mem.Allocator, cfg: *const types.Config) void {
         freeStr(allocator, proj.name);
         freeStr(allocator, proj.admin_from);
         freeStrSlice(allocator, proj.disabled_commands);
+        freeStrSlice(allocator, proj.keep_alive_sessions);
         freeStr(allocator, proj.default_role);
         for (proj.roles) |role| {
             freeStr(allocator, role.name);
@@ -105,6 +106,7 @@ pub fn freeConfig(allocator: std.mem.Allocator, cfg: *const types.Config) void {
         freeStr(allocator, proj.telegram.ignore_file);
         freeStr(allocator, proj.telegram.ignore_exempt);
         freeStr(allocator, proj.telegram.reply_from);
+        freeStr(allocator, proj.telegram.receiver_socket);
     }
     if (cfg.projects.len > 0) allocator.free(cfg.projects);
 }
@@ -175,6 +177,23 @@ const RoleBuilder = struct {
     }
 };
 
+const GlobalDisplayBuilder = struct {
+    reply_footer: ?bool = null,
+    show_context_indicator: ?bool = null,
+    show_workdir_indicator: ?bool = null,
+    footer_style: []const u8 = "",
+    has_footer_style: bool = false,
+    footer_command: []const u8 = "",
+    has_footer_command: bool = false,
+    thinking_max_len: ?usize = null,
+    tool_max_len: ?usize = null,
+
+    fn deinit(self: *GlobalDisplayBuilder, allocator: std.mem.Allocator) void {
+        freeStr(allocator, self.footer_style);
+        freeStr(allocator, self.footer_command);
+    }
+};
+
 const ProjectBuilder = struct {
     name: []const u8 = "",
     admin_from: []const u8 = "",
@@ -183,18 +202,21 @@ const ProjectBuilder = struct {
     agent_session_idle_timeout_mins: u32 = 20,
     idle_compact_mins: u32 = 0,
     idle_compact_min_tokens: u64 = 70000,
-    reply_footer: bool = true,
-    show_context_indicator: bool = true,
-    show_workdir_indicator: bool = false,
+    reply_footer: ?bool = null,
+    show_context_indicator: ?bool = null,
+    show_workdir_indicator: ?bool = null,
     steer_mid_turn: bool = true,
     batch_queued: bool = true,
     disabled_commands: std.ArrayList([]const u8) = .empty,
+    keep_alive_sessions: std.ArrayList([]const u8) = .empty,
     default_role: []const u8 = "",
     roles: std.ArrayList(RoleBuilder) = .empty,
     display_footer_style: []const u8 = "",
+    has_display_footer_style: bool = false,
     display_footer_command: []const u8 = "",
-    display_thinking_max_len: usize = 0,
-    display_tool_max_len: usize = 0,
+    has_display_footer_command: bool = false,
+    display_thinking_max_len: ?usize = null,
+    display_tool_max_len: ?usize = null,
     auto_compress: types.AutoCompressConfig = .{},
     agent_kind: types.AgentType = .acp,
     agent_cmd: []const u8 = "",
@@ -231,12 +253,15 @@ const ProjectBuilder = struct {
     tg_ignore_file: []const u8 = "",
     tg_ignore_exempt: []const u8 = "",
     tg_reply_from: []const u8 = "",
+    tg_receiver_socket: []const u8 = "",
 
     fn deinit(self: *ProjectBuilder, allocator: std.mem.Allocator) void {
         freeStr(allocator, self.name);
         freeStr(allocator, self.admin_from);
         freeStrSlice(allocator, self.disabled_commands.items);
         self.disabled_commands.deinit(allocator);
+        freeStrSlice(allocator, self.keep_alive_sessions.items);
+        self.keep_alive_sessions.deinit(allocator);
         freeStr(allocator, self.default_role);
         for (self.roles.items) |*r| r.deinit(allocator);
         self.roles.deinit(allocator);
@@ -271,6 +296,7 @@ const ProjectBuilder = struct {
         freeStr(allocator, self.tg_ignore_file);
         freeStr(allocator, self.tg_ignore_exempt);
         freeStr(allocator, self.tg_reply_from);
+        freeStr(allocator, self.tg_receiver_socket);
     }
 
     fn getOrCreateRole(self: *ProjectBuilder, allocator: std.mem.Allocator, role_name: []const u8) !*RoleBuilder {
@@ -283,7 +309,11 @@ const ProjectBuilder = struct {
         return &self.roles.items[self.roles.items.len - 1];
     }
 
-    fn toProjectConfig(self: *ProjectBuilder, allocator: std.mem.Allocator) !types.ProjectConfig {
+    fn toProjectConfig(
+        self: *ProjectBuilder,
+        allocator: std.mem.Allocator,
+        global_display: *const GlobalDisplayBuilder,
+    ) !types.ProjectConfig {
         var roles_out = try allocator.alloc(types.RoleConfig, self.roles.items.len);
         var roles_built: usize = 0;
         errdefer {
@@ -311,6 +341,22 @@ const ProjectBuilder = struct {
             break :blk s;
         } else try allocator.dupe(u8, "member");
         errdefer freeStr(allocator, default_role);
+
+        const display_footer_style = if (self.has_display_footer_style)
+            takeStr(&self.display_footer_style)
+        else if (global_display.has_footer_style)
+            try dupeOrEmpty(allocator, global_display.footer_style)
+        else
+            "";
+        errdefer freeStr(allocator, display_footer_style);
+
+        const display_footer_command = if (self.has_display_footer_command)
+            takeStr(&self.display_footer_command)
+        else if (global_display.has_footer_command)
+            try dupeOrEmpty(allocator, global_display.footer_command)
+        else
+            "";
+        errdefer freeStr(allocator, display_footer_command);
 
         const agent_work_dir = if (self.agent_work_dir.len > 0) blk: {
             const s = self.agent_work_dir;
@@ -356,6 +402,8 @@ const ProjectBuilder = struct {
 
         const disabled_commands = try self.disabled_commands.toOwnedSlice(allocator);
         errdefer freeStrSlice(allocator, disabled_commands);
+        const keep_alive_sessions = try self.keep_alive_sessions.toOwnedSlice(allocator);
+        errdefer freeStrSlice(allocator, keep_alive_sessions);
         const agent_args = try self.agent_args.toOwnedSlice(allocator);
         errdefer freeStrSlice(allocator, agent_args);
         const agent_env = try self.agent_env.toOwnedSlice(allocator);
@@ -368,19 +416,20 @@ const ProjectBuilder = struct {
             .agent_session_idle_timeout_mins = self.agent_session_idle_timeout_mins,
             .idle_compact_mins = self.idle_compact_mins,
             .idle_compact_min_tokens = self.idle_compact_min_tokens,
-            .reply_footer = self.reply_footer,
-            .show_context_indicator = self.show_context_indicator,
-            .show_workdir_indicator = self.show_workdir_indicator,
+            .reply_footer = self.reply_footer orelse global_display.reply_footer orelse true,
+            .show_context_indicator = self.show_context_indicator orelse global_display.show_context_indicator orelse true,
+            .show_workdir_indicator = self.show_workdir_indicator orelse global_display.show_workdir_indicator orelse false,
             .steer_mid_turn = self.steer_mid_turn,
             .batch_queued = self.batch_queued,
             .disabled_commands = disabled_commands,
+            .keep_alive_sessions = keep_alive_sessions,
             .default_role = default_role,
             .roles = roles_out,
             .display = .{
-                .footer_style = takeStr(&self.display_footer_style),
-                .footer_command = takeStr(&self.display_footer_command),
-                .thinking_max_len = self.display_thinking_max_len,
-                .tool_max_len = self.display_tool_max_len,
+                .footer_style = display_footer_style,
+                .footer_command = display_footer_command,
+                .thinking_max_len = self.display_thinking_max_len orelse global_display.thinking_max_len orelse 0,
+                .tool_max_len = self.display_tool_max_len orelse global_display.tool_max_len orelse 0,
             },
             .auto_compress = self.auto_compress,
             .agent = .{
@@ -421,6 +470,7 @@ const ProjectBuilder = struct {
                 .ignore_file = takeStr(&self.tg_ignore_file),
                 .ignore_exempt = takeStr(&self.tg_ignore_exempt),
                 .reply_from = takeStr(&self.tg_reply_from),
+                .receiver_socket = takeStr(&self.tg_receiver_socket),
             },
         };
         return proj;
@@ -445,6 +495,7 @@ const ConfigBuilder = struct {
     speech_api_base: []const u8 = "",
     speech_api_key: []const u8 = "",
     speech_model: []const u8 = "",
+    global_display: GlobalDisplayBuilder = .{},
     projects: std.ArrayList(ProjectBuilder) = .empty,
 
     fn deinit(self: *ConfigBuilder) void {
@@ -456,6 +507,7 @@ const ConfigBuilder = struct {
         freeStr(self.allocator, self.speech_api_base);
         freeStr(self.allocator, self.speech_api_key);
         freeStr(self.allocator, self.speech_model);
+        self.global_display.deinit(self.allocator);
         for (self.projects.items) |*p| p.deinit(self.allocator);
         self.projects.deinit(self.allocator);
     }
@@ -481,7 +533,7 @@ const ConfigBuilder = struct {
             if (built_count == 0) self.allocator.free(projects_out);
         }
         for (self.projects.items) |*pb| {
-            projects_out[built_count] = try pb.toProjectConfig(self.allocator);
+            projects_out[built_count] = try pb.toProjectConfig(self.allocator, &self.global_display);
             built_count += 1;
         }
         self.projects.clearRetainingCapacity();
@@ -552,6 +604,33 @@ const ConfigBuilder = struct {
         if (std.mem.eql(u8, sec[0], "api")) {
             if (sec.len == 1 and (std.mem.eql(u8, key, "socket") or std.mem.eql(u8, key, "api_socket"))) {
                 if (asString(val)) |s| try replaceStr(self.allocator, &self.api_socket, s);
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, sec[0], "display")) {
+            if (sec.len == 1) {
+                if (std.mem.eql(u8, key, "footer_style")) {
+                    if (asString(val)) |s| {
+                        try replaceStr(self.allocator, &self.global_display.footer_style, s);
+                        self.global_display.has_footer_style = true;
+                    }
+                } else if (std.mem.eql(u8, key, "footer_command")) {
+                    if (asString(val)) |s| {
+                        try replaceStr(self.allocator, &self.global_display.footer_command, s);
+                        self.global_display.has_footer_command = true;
+                    }
+                } else if (std.mem.eql(u8, key, "thinking_max_len")) {
+                    if (asUsize(val)) |n| self.global_display.thinking_max_len = n;
+                } else if (std.mem.eql(u8, key, "tool_max_len")) {
+                    if (asUsize(val)) |n| self.global_display.tool_max_len = n;
+                } else if (std.mem.eql(u8, key, "reply_footer")) {
+                    if (asBool(val)) |b| self.global_display.reply_footer = b;
+                } else if (std.mem.eql(u8, key, "show_context_indicator")) {
+                    if (asBool(val)) |b| self.global_display.show_context_indicator = b;
+                } else if (std.mem.eql(u8, key, "show_workdir_indicator")) {
+                    if (asBool(val)) |b| self.global_display.show_workdir_indicator = b;
+                }
             }
             return;
         }
@@ -629,6 +708,8 @@ const ConfigBuilder = struct {
                 if (asBool(val)) |b| proj.batch_queued = b;
             } else if (std.mem.eql(u8, key, "disabled_commands")) {
                 try setStringList(self.allocator, &proj.disabled_commands, val);
+            } else if (std.mem.eql(u8, key, "keep_alive_sessions")) {
+                try setStringList(self.allocator, &proj.keep_alive_sessions, val);
             }
             return;
         }
@@ -636,9 +717,15 @@ const ConfigBuilder = struct {
         if (std.mem.eql(u8, sub[0], "display")) {
             if (sub.len == 1) {
                 if (std.mem.eql(u8, key, "footer_style")) {
-                    if (asString(val)) |s| try replaceStr(self.allocator, &proj.display_footer_style, s);
+                    if (asString(val)) |s| {
+                        try replaceStr(self.allocator, &proj.display_footer_style, s);
+                        proj.has_display_footer_style = true;
+                    }
                 } else if (std.mem.eql(u8, key, "footer_command")) {
-                    if (asString(val)) |s| try replaceStr(self.allocator, &proj.display_footer_command, s);
+                    if (asString(val)) |s| {
+                        try replaceStr(self.allocator, &proj.display_footer_command, s);
+                        proj.has_display_footer_command = true;
+                    }
                 } else if (std.mem.eql(u8, key, "thinking_max_len")) {
                     if (asUsize(val)) |n| proj.display_thinking_max_len = n;
                 } else if (std.mem.eql(u8, key, "tool_max_len")) {
@@ -783,6 +870,8 @@ const ConfigBuilder = struct {
                 try setStringOrJoined(self.allocator, &proj.tg_ignore_exempt, val);
             } else if (std.mem.eql(u8, key, "reply_from")) {
                 try setStringOrJoined(self.allocator, &proj.tg_reply_from, val);
+            } else if (std.mem.eql(u8, key, "receiver_socket")) {
+                if (asString(val)) |s| try replaceStr(self.allocator, &proj.tg_receiver_socket, s);
             }
             return;
         }
@@ -1610,4 +1699,71 @@ test "loadFile roundtrip" {
     try std.testing.expectEqualStrings("/tmp/zc", parsed.config.data_dir);
     try std.testing.expectEqual(@as(usize, 1), parsed.config.projects.len);
     try std.testing.expectEqual(types.AgentType.codex, parsed.config.projects[0].agent.kind);
+}
+
+test "parseToml top-level [display] inheritance, keep_alive_sessions, and receiver_socket" {
+    const sample =
+        \\[display]
+        \\reply_footer = false
+        \\footer_style = "statusline"
+        \\footer_command = "/usr/local/bin/global-statusline"
+        \\thinking_max_len = 300
+        \\tool_max_len = 500
+        \\
+        \\[[projects]]
+        \\name = "inherited"
+        \\keep_alive_sessions = ["telegram:100:100", "wife"]
+        \\[projects.agent]
+        \\type = "pi"
+        \\[projects.agent.options]
+        \\rpc = false
+        \\[[projects.platforms]]
+        \\type = "telegram-rich"
+        \\[projects.platforms.options]
+        \\token = "tok1"
+        \\receiver_socket = "/run/tg-gw.sock"
+        \\
+        \\[[projects]]
+        \\name = "overridden"
+        \\reply_footer = true
+        \\[projects.display]
+        \\footer_style = "compact"
+        \\footer_command = "/usr/local/bin/custom-statusline"
+        \\thinking_max_len = 0
+        \\tool_max_len = 120
+        \\[projects.agent]
+        \\type = "codex"
+        \\[[projects.platforms]]
+        \\type = "telegram"
+        \\[projects.platforms.options]
+        \\token = "tok2"
+    ;
+
+    var cfg = try parseToml(std.testing.allocator, sample);
+    defer freeConfig(std.testing.allocator, &cfg);
+
+    try std.testing.expectEqual(@as(usize, 2), cfg.projects.len);
+
+    // Project 0 inherits global [display] and sets keep_alive_sessions + receiver_socket + rpc = false
+    const p0 = cfg.projects[0];
+    try std.testing.expect(!p0.reply_footer);
+    try std.testing.expectEqualStrings("statusline", p0.display.footer_style);
+    try std.testing.expectEqualStrings("/usr/local/bin/global-statusline", p0.display.footer_command);
+    try std.testing.expectEqual(@as(usize, 300), p0.display.thinking_max_len);
+    try std.testing.expectEqual(@as(usize, 500), p0.display.tool_max_len);
+    try std.testing.expectEqual(@as(usize, 2), p0.keep_alive_sessions.len);
+    try std.testing.expectEqualStrings("telegram:100:100", p0.keep_alive_sessions[0]);
+    try std.testing.expectEqualStrings("wife", p0.keep_alive_sessions[1]);
+    try std.testing.expect(!p0.agent.rpc);
+    try std.testing.expectEqualStrings("/run/tg-gw.sock", p0.telegram.receiver_socket);
+
+    // Project 1 overrides global [display] (including reply_footer=true and thinking_max_len=0)
+    const p1 = cfg.projects[1];
+    try std.testing.expect(p1.reply_footer);
+    try std.testing.expectEqualStrings("compact", p1.display.footer_style);
+    try std.testing.expectEqualStrings("/usr/local/bin/custom-statusline", p1.display.footer_command);
+    try std.testing.expectEqual(@as(usize, 0), p1.display.thinking_max_len);
+    try std.testing.expectEqual(@as(usize, 120), p1.display.tool_max_len);
+    try std.testing.expectEqual(@as(usize, 0), p1.keep_alive_sessions.len);
+    try std.testing.expectEqualStrings("", p1.telegram.receiver_socket);
 }

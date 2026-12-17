@@ -83,35 +83,52 @@ def transcribe(audio_path: str) -> str:
 
     import numpy as np
     import onnx_asr
+    import onnxruntime as rt
 
     samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
     if samples.size == 0:
         return ""
 
     duration_sec = float(samples.size) / float(SAMPLE_RATE)
+    so = rt.SessionOptions()
+    so.intra_op_num_threads = 4
+    so.inter_op_num_threads = 1
     providers = ["CPUExecutionProvider"]
 
-    local_model_dir = os.path.join(models_dir, "gigaam-v3-e2e-rnnt")
-    if os.path.isdir(local_model_dir):
+    local_model_dir = None
+    for cand in ("gigaam-v3", "gigaam-v3-e2e-rnnt"):
+        p = os.path.join(models_dir, cand)
+        if os.path.isdir(p):
+            local_model_dir = p
+            break
+
+    if local_model_dir:
         model = onnx_asr.load_model(
             "gigaam-v3-e2e-rnnt",
-            path=local_model_dir,
+            local_model_dir,
             quantization="int8",
+            sess_options=so,
             providers=providers,
         )
     else:
         model = onnx_asr.load_model(
             "gigaam-v3-e2e-rnnt",
             quantization="int8",
+            sess_options=so,
             providers=providers,
         )
 
     if duration_sec > VAD_THRESHOLD_SEC:
-        local_vad_dir = os.path.join(models_dir, "silero")
-        if os.path.isdir(local_vad_dir):
-            vad = onnx_asr.load_vad("silero", path=local_vad_dir, providers=providers)
+        local_vad_dir = None
+        for cand in ("silero-vad", "silero"):
+            p = os.path.join(models_dir, cand)
+            if os.path.isdir(p):
+                local_vad_dir = p
+                break
+        if local_vad_dir:
+            vad = onnx_asr.load_vad("silero", local_vad_dir, sess_options=so, providers=providers)
         else:
-            vad = onnx_asr.load_vad("silero", providers=providers)
+            vad = onnx_asr.load_vad("silero", sess_options=so, providers=providers)
         model = model.with_vad(vad)
 
     result = model.recognize(samples, sample_rate=SAMPLE_RATE)

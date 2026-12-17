@@ -418,7 +418,18 @@ pub fn extractGeminiText(allocator: std.mem.Allocator, json_bytes: []const u8) !
     }
 
     const trimmed = std.mem.trim(u8, out.written(), " \t\r\n");
-    if (trimmed.len == 0) return error.InvalidGeminiResponse;
+    if (trimmed.len == 0) {
+        // Silent audio returns status="completed" with 0 output tokens and no outputs/steps.
+        if (root.get("status")) |st| {
+            if (st == .string and std.mem.eql(u8, st.string, "completed")) {
+                return allocator.dupe(u8, "");
+            }
+        }
+        if (root.get("outputs") != null or root.get("steps") != null) {
+            return allocator.dupe(u8, "");
+        }
+        return error.InvalidGeminiResponse;
+    }
     return allocator.dupe(u8, trimmed);
 }
 
@@ -739,19 +750,26 @@ fn transcribeWithGeminiOnce(
             .content_type = .{ .override = "application/json" },
         },
         .extra_headers = &extra_headers,
-    }) catch {
+    }) catch |err| {
+        std.log.err("[gemini] fetch error: {s}", .{@errorName(err)});
         return .{ .retryable = true, .text = null };
     };
 
     const code = @intFromEnum(res.status);
     if (code == 429 or code >= 500) {
+        const snippet = resp_out.written()[0..@min(resp_out.written().len, 300)];
+        std.log.err("[gemini] HTTP {d} (retryable): {s}", .{ code, snippet });
         return .{ .retryable = true, .text = null };
     }
     if (res.status.class() != .success) {
+        const snippet = resp_out.written()[0..@min(resp_out.written().len, 300)];
+        std.log.err("[gemini] HTTP {d}: {s}", .{ code, snippet });
         return .{ .retryable = false, .text = null };
     }
 
-    const text = extractGeminiText(allocator, resp_out.written()) catch {
+    const text = extractGeminiText(allocator, resp_out.written()) catch |err| {
+        const snippet = resp_out.written()[0..@min(resp_out.written().len, 300)];
+        std.log.err("[gemini] parse error {s}: {s}", .{ @errorName(err), snippet });
         return .{ .retryable = false, .text = null };
     };
     return .{ .retryable = false, .text = text };
@@ -820,8 +838,15 @@ fn transcribeWithGigaam(
     defer allocator.free(res.stderr);
 
     switch (res.term) {
-        .exited => |code| if (code != 0) return error.GigaamFailed,
-        else => return error.GigaamFailed,
+        .exited => |code| if (code != 0) {
+            const err_snip = res.stderr[0..@min(res.stderr.len, 400)];
+            std.log.err("[gigaam] exited {d}: {s}", .{ code, err_snip });
+            return error.GigaamFailed;
+        },
+        else => |t| {
+            std.log.err("[gigaam] terminated abnormally: {any}", .{t});
+            return error.GigaamFailed;
+        },
     }
 
     const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
