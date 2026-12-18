@@ -24,6 +24,7 @@ pub const TelegramBot = struct {
     io: Io,
     config: types.TelegramPlatformConfig,
     data_dir: []u8,
+    project_name: []u8 = &.{},
     client: api.Client,
     bot_id: i64 = 0,
     bot_username: []u8 = &.{},
@@ -61,10 +62,29 @@ pub const TelegramBot = struct {
     pub fn deinit(self: *TelegramBot) void {
         self.client.deinit();
         self.allocator.free(self.data_dir);
+        if (self.project_name.len > 0) {
+            self.allocator.free(self.project_name);
+        }
         if (self.bot_username.len > 0) {
             self.allocator.free(self.bot_username);
         }
         self.* = undefined;
+    }
+
+    /// Set project name so downloaded attachments are isolated per project
+    /// (`<data_dir>/attachments/<project>/...`).
+    pub fn setProjectName(self: *TelegramBot, name: []const u8) Allocator.Error!void {
+        if (self.project_name.len > 0) {
+            self.allocator.free(self.project_name);
+            self.project_name = &.{};
+        }
+        if (name.len == 0) return;
+        var buf: [128]u8 = undefined;
+        const safe = sanitizeFilename(&buf, name);
+        const trimmed = std.mem.trim(u8, safe, ".");
+        if (trimmed.len > 0) {
+            self.project_name = try self.allocator.dupe(u8, trimmed);
+        }
     }
 
     /// Set bot identity manually (useful for unit tests or pre-fetched identity).
@@ -266,83 +286,53 @@ pub const TelegramBot = struct {
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        // Collect & optionally download attachments into <data_dir>/attachments/
+        // Collect & optionally download attachments into <data_dir>/attachments/[<project>/]
+        // First collect any attachments from reply_to_message (chronologically earlier),
+        // then attachments on the incoming message itself.
         var attachments: std.ArrayList(types.Attachment) = .empty;
-        if (msg.photo_file_id.len > 0) {
-            const local_path = if (download_attachments)
-                try self.downloadAttachment(arena, msg.chat.id, msg.message_id, msg.photo_file_id, "photo.jpg")
-            else
-                "";
-            try attachments.append(arena, .{
-                .kind = .image,
-                .path = local_path,
-                .mime_type = "image/jpeg",
-                .file_name = "photo.jpg",
-                .file_id = try arena.dupe(u8, msg.photo_file_id),
-            });
+        if (msg.reply_to_message) |r| {
+            try self.collectMediaAttachments(
+                arena,
+                &attachments,
+                msg.chat.id,
+                r.message_id,
+                r.photo_file_id,
+                r.voice,
+                r.video_note,
+                r.audio,
+                r.document,
+                download_attachments,
+                true,
+            );
         }
-        if (msg.voice) |v| {
-            const local_path = if (download_attachments)
-                try self.downloadAttachment(arena, msg.chat.id, msg.message_id, v.file_id, "voice.ogg")
-            else
-                "";
-            try attachments.append(arena, .{
-                .kind = .voice,
-                .path = local_path,
-                .mime_type = try arena.dupe(u8, if (v.mime_type.len > 0) v.mime_type else "audio/ogg"),
-                .file_name = "voice.ogg",
-                .file_id = try arena.dupe(u8, v.file_id),
-                .duration_sec = v.duration_sec,
-            });
-        }
-        if (msg.video_note) |vn| {
-            const local_path = if (download_attachments)
-                try self.downloadAttachment(arena, msg.chat.id, msg.message_id, vn.file_id, "video_note.mp4")
-            else
-                "";
-            try attachments.append(arena, .{
-                .kind = .video_note,
-                .path = local_path,
-                .mime_type = "video/mp4",
-                .file_name = "video_note.mp4",
-                .file_id = try arena.dupe(u8, vn.file_id),
-                .duration_sec = vn.duration_sec,
-            });
-        }
-        if (msg.audio) |a| {
-            const fname = if (a.file_name.len > 0) a.file_name else "audio.mp3";
-            const local_path = if (download_attachments)
-                try self.downloadAttachment(arena, msg.chat.id, msg.message_id, a.file_id, fname)
-            else
-                "";
-            try attachments.append(arena, .{
-                .kind = .audio,
-                .path = local_path,
-                .mime_type = try arena.dupe(u8, a.mime_type),
-                .file_name = try arena.dupe(u8, fname),
-                .file_id = try arena.dupe(u8, a.file_id),
-                .duration_sec = a.duration_sec,
-            });
-        }
-        if (msg.document) |d| {
-            const fname = if (d.file_name.len > 0) d.file_name else "document.bin";
-            const local_path = if (download_attachments)
-                try self.downloadAttachment(arena, msg.chat.id, msg.message_id, d.file_id, fname)
-            else
-                "";
-            try attachments.append(arena, .{
-                .kind = .document,
-                .path = local_path,
-                .mime_type = try arena.dupe(u8, d.mime_type),
-                .file_name = try arena.dupe(u8, fname),
-                .file_id = try arena.dupe(u8, d.file_id),
-            });
-        }
+        try self.collectMediaAttachments(
+            arena,
+            &attachments,
+            msg.chat.id,
+            msg.message_id,
+            msg.photo_file_id,
+            msg.voice,
+            msg.video_note,
+            msg.audio,
+            msg.document,
+            download_attachments,
+            false,
+        );
 
         const cleaned_text = if (eph_parsed) |ep|
             try arena.dupe(u8, ep.args)
         else
             try stripBotMention(arena, raw_text, self.bot_username);
+
+        const reply_sender: []const u8 = if (msg.reply_to_message) |r| blk: {
+            if (r.from_name.len > 0) break :blk try arena.dupe(u8, r.from_name);
+            if (r.from_username.len > 0) break :blk try arena.dupe(u8, r.from_username);
+            break :blk "";
+        } else "";
+        const reply_text: []const u8 = if (msg.reply_to_message) |r|
+            try arena.dupe(u8, r.effectiveText())
+        else
+            "";
 
         return .{
             .arena = arena_state,
@@ -351,6 +341,8 @@ pub const TelegramBot = struct {
                 .chat_id = msg.chat.id,
                 .message_id = msg.message_id,
                 .reply_to_message_id = if (msg.reply_to_message) |r| r.message_id else 0,
+                .reply_to_sender = reply_sender,
+                .reply_to_text = reply_text,
                 .thread_id = thread_id,
                 .user_id = from.id,
                 .username = try arena.dupe(u8, from.username),
@@ -366,27 +358,158 @@ pub const TelegramBot = struct {
         };
     }
 
+    fn collectMediaAttachments(
+        self: *TelegramBot,
+        arena: Allocator,
+        attachments: *std.ArrayList(types.Attachment),
+        chat_id: i64,
+        source_message_id: i64,
+        photo_file_id: []const u8,
+        voice: ?api.TgAudioAttachment,
+        video_note: ?api.TgAudioAttachment,
+        audio: ?api.TgAudioAttachment,
+        document: ?api.TgDocumentAttachment,
+        download_attachments: bool,
+        from_reply: bool,
+    ) !void {
+        if (photo_file_id.len > 0) {
+            const local_path = if (download_attachments)
+                try self.downloadAttachment(arena, chat_id, source_message_id, photo_file_id, "", "photo.jpg", ".jpg")
+            else
+                "";
+            try attachments.append(arena, .{
+                .kind = .image,
+                .path = local_path,
+                .mime_type = "image/jpeg",
+                .file_name = "photo.jpg",
+                .file_id = try arena.dupe(u8, photo_file_id),
+                .from_reply = from_reply,
+                .source_message_id = source_message_id,
+                .download_failed = download_attachments and local_path.len == 0,
+            });
+        }
+        if (voice) |v| {
+            const local_path = if (download_attachments)
+                try self.downloadAttachment(arena, chat_id, source_message_id, v.file_id, "", "voice.ogg", "")
+            else
+                "";
+            try attachments.append(arena, .{
+                .kind = .voice,
+                .path = local_path,
+                .mime_type = try arena.dupe(u8, if (v.mime_type.len > 0) v.mime_type else "audio/ogg"),
+                .file_name = "voice.ogg",
+                .file_id = try arena.dupe(u8, v.file_id),
+                .duration_sec = v.duration_sec,
+                .from_reply = from_reply,
+                .source_message_id = source_message_id,
+                .download_failed = download_attachments and local_path.len == 0,
+            });
+        }
+        if (video_note) |vn| {
+            const local_path = if (download_attachments)
+                try self.downloadAttachment(arena, chat_id, source_message_id, vn.file_id, "", "video_note.mp4", "")
+            else
+                "";
+            try attachments.append(arena, .{
+                .kind = .video_note,
+                .path = local_path,
+                .mime_type = "video/mp4",
+                .file_name = "video_note.mp4",
+                .file_id = try arena.dupe(u8, vn.file_id),
+                .duration_sec = vn.duration_sec,
+                .from_reply = from_reply,
+                .source_message_id = source_message_id,
+                .download_failed = download_attachments and local_path.len == 0,
+            });
+        }
+        if (audio) |a| {
+            const fname = if (a.file_name.len > 0) a.file_name else "audio.mp3";
+            const local_path = if (download_attachments)
+                try self.downloadAttachment(arena, chat_id, source_message_id, a.file_id, a.file_name, "audio.mp3", "")
+            else
+                "";
+            try attachments.append(arena, .{
+                .kind = .audio,
+                .path = local_path,
+                .mime_type = try arena.dupe(u8, a.mime_type),
+                .file_name = try arena.dupe(u8, fname),
+                .file_id = try arena.dupe(u8, a.file_id),
+                .duration_sec = a.duration_sec,
+                .from_reply = from_reply,
+                .source_message_id = source_message_id,
+                .download_failed = download_attachments and local_path.len == 0,
+            });
+        }
+        if (document) |d| {
+            const fname = if (d.file_name.len > 0) d.file_name else "document.bin";
+            const is_img = isImageDocument(d.mime_type, fname);
+            const ensure_ext = if (is_img) imageExtensionForMimeOrName(d.mime_type, fname) else "";
+            const local_path = if (download_attachments)
+                try self.downloadAttachment(arena, chat_id, source_message_id, d.file_id, d.file_name, "document.bin", ensure_ext)
+            else
+                "";
+            try attachments.append(arena, .{
+                .kind = if (is_img) .image else .document,
+                .path = local_path,
+                .mime_type = try arena.dupe(u8, if (is_img) normalizeImageMime(d.mime_type, fname) else d.mime_type),
+                .file_name = try arena.dupe(u8, fname),
+                .file_id = try arena.dupe(u8, d.file_id),
+                .from_reply = from_reply,
+                .source_message_id = source_message_id,
+                .download_failed = download_attachments and local_path.len == 0,
+            });
+        }
+    }
+
     fn downloadAttachment(
         self: *TelegramBot,
         arena: Allocator,
         chat_id: i64,
         message_id: i64,
         file_id: []const u8,
+        preferred_name: []const u8,
         fallback_name: []const u8,
+        ensure_image_ext: []const u8,
     ) ![]const u8 {
         if (self.data_dir.len == 0 or file_id.len == 0) return "";
         const remote_path = self.client.getFile(file_id) catch return "";
         defer self.allocator.free(remote_path);
 
-        const base = std.fs.path.basename(if (remote_path.len > 0) remote_path else fallback_name);
-        var safe_name_buf: [128]u8 = undefined;
-        const safe_name = sanitizeFilename(&safe_name_buf, if (base.len > 0) base else fallback_name);
+        const remote_base = std.fs.path.basename(remote_path);
+        const chosen_raw = if (preferred_name.len > 0)
+            preferred_name
+        else if (remote_base.len > 0)
+            remote_base
+        else
+            fallback_name;
 
-        const dest_path = try std.fmt.allocPrint(
-            arena,
-            "{s}/attachments/{d}_{d}_{s}",
-            .{ self.data_dir, chat_id, message_id, safe_name },
-        );
+        var safe_name_buf: [128]u8 = undefined;
+        var safe_name = sanitizeFilename(&safe_name_buf, chosen_raw);
+        safe_name = std.mem.trimStart(u8, safe_name, ".");
+        if (safe_name.len == 0) safe_name = fallback_name;
+
+        const final_name: []const u8 = if (ensure_image_ext.len > 0 and !hasImageExtension(safe_name))
+            try std.fmt.allocPrint(arena, "{s}{s}", .{ safe_name, ensure_image_ext })
+        else
+            safe_name;
+
+        const dest_path = if (self.project_name.len > 0)
+            try std.fmt.allocPrint(
+                arena,
+                "{s}/attachments/{s}/{d}_{d}_{s}",
+                .{ self.data_dir, self.project_name, chat_id, message_id, final_name },
+            )
+        else
+            try std.fmt.allocPrint(
+                arena,
+                "{s}/attachments/{d}_{d}_{s}",
+                .{ self.data_dir, chat_id, message_id, final_name },
+            );
+
+        if (Io.Dir.cwd().statFile(self.io, dest_path, .{})) |st| {
+            if (st.kind == .file and st.size > 0) return dest_path;
+        } else |_| {}
+
         self.client.downloadFile(remote_path, dest_path) catch return "";
         return dest_path;
     }
@@ -1216,6 +1339,59 @@ fn stripBotMention(allocator: Allocator, text: []const u8, bot_username: []const
     return allocator.dupe(u8, trimmed);
 }
 
+fn hasImageExtension(name: []const u8) bool {
+    return std.ascii.endsWithIgnoreCase(name, ".jpg") or
+        std.ascii.endsWithIgnoreCase(name, ".jpeg") or
+        std.ascii.endsWithIgnoreCase(name, ".png") or
+        std.ascii.endsWithIgnoreCase(name, ".webp") or
+        std.ascii.endsWithIgnoreCase(name, ".gif");
+}
+
+fn stripMimeParams(mime: []const u8) []const u8 {
+    const semi = std.mem.indexOfScalar(u8, mime, ';') orelse mime.len;
+    return std.mem.trim(u8, mime[0..semi], " \t");
+}
+
+pub fn isImageDocument(mime_type: []const u8, file_name: []const u8) bool {
+    const base_mime = stripMimeParams(mime_type);
+    if (std.ascii.eqlIgnoreCase(base_mime, "image/jpeg") or
+        std.ascii.eqlIgnoreCase(base_mime, "image/jpg") or
+        std.ascii.eqlIgnoreCase(base_mime, "image/png") or
+        std.ascii.eqlIgnoreCase(base_mime, "image/webp") or
+        std.ascii.eqlIgnoreCase(base_mime, "image/gif"))
+    {
+        return true;
+    }
+    if (base_mime.len == 0 or std.ascii.eqlIgnoreCase(base_mime, "application/octet-stream")) {
+        return hasImageExtension(file_name);
+    }
+    return false;
+}
+
+fn imageExtensionForMimeOrName(mime_type: []const u8, file_name: []const u8) []const u8 {
+    const base_mime = stripMimeParams(mime_type);
+    if (std.ascii.eqlIgnoreCase(base_mime, "image/jpeg") or std.ascii.eqlIgnoreCase(base_mime, "image/jpg")) return ".jpg";
+    if (std.ascii.eqlIgnoreCase(base_mime, "image/png")) return ".png";
+    if (std.ascii.eqlIgnoreCase(base_mime, "image/webp")) return ".webp";
+    if (std.ascii.eqlIgnoreCase(base_mime, "image/gif")) return ".gif";
+    if (std.ascii.endsWithIgnoreCase(file_name, ".jpg") or std.ascii.endsWithIgnoreCase(file_name, ".jpeg")) return ".jpg";
+    if (std.ascii.endsWithIgnoreCase(file_name, ".webp")) return ".webp";
+    if (std.ascii.endsWithIgnoreCase(file_name, ".gif")) return ".gif";
+    return ".png";
+}
+
+fn normalizeImageMime(mime_type: []const u8, file_name: []const u8) []const u8 {
+    const base_mime = stripMimeParams(mime_type);
+    if (std.ascii.eqlIgnoreCase(base_mime, "image/jpeg") or std.ascii.eqlIgnoreCase(base_mime, "image/jpg")) return "image/jpeg";
+    if (std.ascii.eqlIgnoreCase(base_mime, "image/png")) return "image/png";
+    if (std.ascii.eqlIgnoreCase(base_mime, "image/webp")) return "image/webp";
+    if (std.ascii.eqlIgnoreCase(base_mime, "image/gif")) return "image/gif";
+    if (std.ascii.endsWithIgnoreCase(file_name, ".jpg") or std.ascii.endsWithIgnoreCase(file_name, ".jpeg")) return "image/jpeg";
+    if (std.ascii.endsWithIgnoreCase(file_name, ".webp")) return "image/webp";
+    if (std.ascii.endsWithIgnoreCase(file_name, ".gif")) return "image/gif";
+    return "image/png";
+}
+
 fn sanitizeFilename(buf: *[128]u8, name: []const u8) []const u8 {
     var len: usize = 0;
     for (name) |c| {
@@ -1553,4 +1729,136 @@ test "DraftStream records events, builds progress card HTML, and formats complet
     if (false) {
         try bot.pollLoop({}, dummyCb);
     }
+}
+
+test "isImageDocument and processUpdate forward reply attachments and classify image documents" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expect(isImageDocument("image/png", "chart.png"));
+    try std.testing.expect(isImageDocument("image/jpeg; charset=binary", "file"));
+    try std.testing.expect(isImageDocument("application/octet-stream", "shot.WEBP"));
+    try std.testing.expect(!isImageDocument("application/pdf", "report.pdf"));
+    try std.testing.expect(!isImageDocument("image/svg+xml", "icon.svg"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(abs_dir);
+
+    // Local loopback HTTP mock serving getFile + file download (extensionless remote path)
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const MockCtx = struct {
+        srv: *Io.net.Server,
+        io: Io,
+    };
+    var ctx: MockCtx = .{ .srv = &server, .io = io };
+    const th = try std.Thread.spawn(.{}, struct {
+        fn run(c: *MockCtx) void {
+            for (0..4) |_| {
+                const stream = c.srv.accept(c.io) catch return;
+                defer stream.close(c.io);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var sr = stream.reader(c.io, &rbuf);
+                var sw = stream.writer(c.io, &wbuf);
+                var hs = std.http.Server.init(&sr.interface, &sw.interface);
+                var req = hs.receiveHead() catch return;
+                if (std.mem.endsWith(u8, req.head.target, "/getFile")) {
+                    req.respond("{\"ok\":true,\"result\":{\"file_path\":\"documents/file_42\"}}", .{ .status = .ok, .keep_alive = false }) catch return;
+                } else if (std.mem.endsWith(u8, req.head.target, "/documents/file_42")) {
+                    req.respond("\x89PNG\r\n\x1a\nFAKEPNG", .{ .status = .ok, .keep_alive = false }) catch return;
+                } else {
+                    req.respond("not found", .{ .status = .not_found, .keep_alive = false }) catch return;
+                }
+            }
+        }
+    }.run, .{&ctx});
+    defer th.join();
+
+    const api_base = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{port});
+    defer alloc.free(api_base);
+
+    var bot = try TelegramBot.init(alloc, io, .{
+        .token = "TEST_TOKEN",
+        .api_base = api_base,
+        .allow_from = "*",
+        .mention_only = true,
+    }, abs_dir);
+    defer bot.deinit();
+    try bot.setBotIdentity(999, "mybot");
+    try bot.setProjectName("demo_proj");
+
+    // Reply to a message carrying an uncompressed PNG document + caption
+    const upd1: api.ParsedUpdate = .{
+        .update_id = 10,
+        .message = .{
+            .message_id = 397395,
+            .date = 1797517000,
+            .chat = .{ .id = -100100, .chat_type = "supergroup" },
+            .from = .{ .id = 1001, .first_name = "Bob" },
+            .text = "@mybot check this",
+            .reply_to_message = .{
+                .message_id = 397390,
+                .from_id = 1002,
+                .from_name = "Alice",
+                .caption = "Metrics screenshot",
+                .document = .{
+                    .file_id = "DOC_PNG_1",
+                    .file_name = "metrics.png",
+                    .mime_type = "image/png",
+                },
+            },
+        },
+    };
+    var rec1 = (try bot.processUpdate(upd1, 1797517000, true)).?;
+    defer rec1.deinit();
+
+    try std.testing.expectEqual(@as(i64, 397390), rec1.msg.reply_to_message_id);
+    try std.testing.expectEqualStrings("Alice", rec1.msg.reply_to_sender);
+    try std.testing.expectEqualStrings("Metrics screenshot", rec1.msg.reply_to_text);
+    try std.testing.expectEqual(@as(usize, 1), rec1.msg.attachments.len);
+    const att1 = rec1.msg.attachments[0];
+    try std.testing.expectEqual(types.AttachmentKind.image, att1.kind);
+    try std.testing.expect(att1.from_reply);
+    try std.testing.expectEqual(@as(i64, 397390), att1.source_message_id);
+    try std.testing.expect(!att1.download_failed);
+    try std.testing.expect(std.mem.indexOf(u8, att1.path, "/attachments/demo_proj/-100100_397390_metrics.png") != null);
+    const saved = try Io.Dir.cwd().readFileAlloc(io, att1.path, alloc, .limited(1024));
+    defer alloc.free(saved);
+    try std.testing.expectEqualStrings("\x89PNG\r\n\x1a\nFAKEPNG", saved);
+
+    // Reply to a non-image PDF document (also verifies PDF stays .document and filename preserved)
+    const upd2: api.ParsedUpdate = .{
+        .update_id = 11,
+        .message = .{
+            .message_id = 397396,
+            .date = 1797517001,
+            .chat = .{ .id = -100100, .chat_type = "supergroup" },
+            .from = .{ .id = 1001, .first_name = "Bob" },
+            .text = "@mybot read pdf",
+            .reply_to_message = .{
+                .message_id = 397391,
+                .from_id = 1002,
+                .from_name = "Alice",
+                .document = .{
+                    .file_id = "DOC_PDF_1",
+                    .file_name = "report.pdf",
+                    .mime_type = "application/pdf",
+                },
+            },
+        },
+    };
+    var rec2 = (try bot.processUpdate(upd2, 1797517001, true)).?;
+    defer rec2.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), rec2.msg.attachments.len);
+    const att2 = rec2.msg.attachments[0];
+    try std.testing.expectEqual(types.AttachmentKind.document, att2.kind);
+    try std.testing.expect(att2.from_reply);
+    try std.testing.expect(std.mem.indexOf(u8, att2.path, "/attachments/demo_proj/-100100_397391_report.pdf") != null);
 }

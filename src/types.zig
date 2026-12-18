@@ -178,6 +178,9 @@ pub const Attachment = struct {
     file_name: []const u8 = "",
     file_id: []const u8 = "",
     duration_sec: u32 = 0,
+    from_reply: bool = false,
+    source_message_id: i64 = 0,
+    download_failed: bool = false,
 };
 
 pub const IncomingMessage = struct {
@@ -185,6 +188,8 @@ pub const IncomingMessage = struct {
     chat_id: i64 = 0,
     message_id: i64 = 0,
     reply_to_message_id: i64 = 0,
+    reply_to_sender: []const u8 = "",
+    reply_to_text: []const u8 = "",
     thread_id: i64 = 0,
     user_id: i64 = 0,
     username: []const u8 = "",

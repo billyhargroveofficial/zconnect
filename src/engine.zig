@@ -242,6 +242,7 @@ pub fn assemblePrompt(
     }
 
     // 2. Group chat context injection (also for ephemeral commands like /ask, /tldr)
+    var have_reply_transcript = false;
     const want_context = (isGroupChat(msg.chat_type) or msg.ephemeral_cmd.len > 0) and
         cfg.telegram.chat_log_dir.len > 0;
     if (want_context) {
@@ -277,8 +278,27 @@ pub fn assemblePrompt(
                 defer allocator.free(reply_tr);
                 try out.appendSlice(allocator, reply_tr);
                 try out.append(allocator, '\n');
+                have_reply_transcript = true;
             }
         }
+    }
+
+    // 2b. Replied-to text/caption snippet (useful in DMs, older replies, or captioned media)
+    const trimmed_reply_text = std.mem.trim(u8, msg.reply_to_text, " \t\r\n");
+    if (msg.reply_to_message_id != 0 and trimmed_reply_text.len > 0) {
+        const trunc_reply = try telegram.chatlog.truncateUtf8(allocator, trimmed_reply_text, 1000);
+        defer allocator.free(trunc_reply);
+        var hdr_buf: [96]u8 = undefined;
+        const r_hdr = std.fmt.bufPrint(&hdr_buf, "[Ответ на сообщение #{d}", .{msg.reply_to_message_id}) catch "[Ответ на сообщение";
+        try out.appendSlice(allocator, r_hdr);
+        if (msg.reply_to_sender.len > 0) {
+            try out.appendSlice(allocator, " (");
+            try appendEscapedSenderName(allocator, &out, msg.reply_to_sender);
+            try out.append(allocator, ')');
+        }
+        try out.appendSlice(allocator, "]: ");
+        try out.appendSlice(allocator, trunc_reply);
+        try out.append(allocator, '\n');
     }
 
     // 3. Attachments: transcribe voice/audio/video_note, collect images & documents
@@ -287,20 +307,41 @@ pub fn assemblePrompt(
         effective_speech.model = cfg.speech_model;
     }
     for (msg.attachments) |att| {
+        const src_id = if (att.source_message_id != 0) att.source_message_id else msg.reply_to_message_id;
         switch (att.kind) {
             .voice, .audio, .video_note => {
+                if (att.from_reply and have_reply_transcript and (att.kind == .voice or att.kind == .video_note)) {
+                    continue;
+                }
+                if (att.download_failed) {
+                    var buf: [128]u8 = undefined;
+                    const note = if (att.from_reply and src_id != 0)
+                        std.fmt.bufPrint(&buf, "[Не удалось скачать аудио-вложение из ответа #{d}]\n", .{src_id}) catch "[Не удалось скачать аудио-вложение из ответа]\n"
+                    else
+                        "[Не удалось скачать аудио-вложение]\n";
+                    try out.appendSlice(allocator, note);
+                    continue;
+                }
                 if (effective_speech.enabled and att.path.len > 0) {
                     if (speech.transcribeFile(allocator, io, effective_speech, att.path)) |transcript| {
                         defer allocator.free(transcript);
                         const trimmed_tr = std.mem.trim(u8, transcript, " \t\r\n");
                         if (trimmed_tr.len > 0) {
-                            const label = switch (att.kind) {
-                                .voice => "[Голосовое сообщение]: ",
-                                .video_note => "[Видеокружок]: ",
-                                .audio => "[Аудио]: ",
-                                else => "[Аудио]: ",
+                            const kind_ru = switch (att.kind) {
+                                .voice => "Голосовое сообщение",
+                                .video_note => "Видеокружок",
+                                .audio => "Аудио",
+                                else => "Аудио",
                             };
-                            try out.appendSlice(allocator, label);
+                            if (att.from_reply and src_id != 0) {
+                                var lbl_buf: [128]u8 = undefined;
+                                const lbl = std.fmt.bufPrint(&lbl_buf, "[{s} из ответа #{d}]: ", .{ kind_ru, src_id }) catch "[Аудио из ответа]: ";
+                                try out.appendSlice(allocator, lbl);
+                            } else {
+                                try out.append(allocator, '[');
+                                try out.appendSlice(allocator, kind_ru);
+                                try out.appendSlice(allocator, "]: ");
+                            }
                             try out.appendSlice(allocator, trimmed_tr);
                             try out.append(allocator, '\n');
                         }
@@ -310,13 +351,67 @@ pub fn assemblePrompt(
             .image => {
                 if (att.path.len > 0) {
                     try images.append(allocator, try allocator.dupe(u8, att.path));
+                    if (att.from_reply and src_id != 0) {
+                        var lbl_buf: [96]u8 = undefined;
+                        const hdr = std.fmt.bufPrint(&lbl_buf, "[Изображение из ответа #{d}", .{src_id}) catch "[Изображение из ответа";
+                        try out.appendSlice(allocator, hdr);
+                        if (att.file_name.len > 0 and !std.mem.eql(u8, att.file_name, "photo.jpg")) {
+                            try out.appendSlice(allocator, " (");
+                            try out.appendSlice(allocator, att.file_name);
+                            try out.appendSlice(allocator, "): ");
+                            try out.appendSlice(allocator, att.path);
+                        }
+                        try out.appendSlice(allocator, "]\n");
+                    }
+                } else if (att.download_failed) {
+                    var lbl_buf: [96]u8 = undefined;
+                    if (att.from_reply and src_id != 0) {
+                        const hdr = std.fmt.bufPrint(&lbl_buf, "[Не удалось скачать изображение из ответа #{d}", .{src_id}) catch "[Не удалось скачать изображение из ответа";
+                        try out.appendSlice(allocator, hdr);
+                    } else {
+                        try out.appendSlice(allocator, "[Не удалось скачать изображение");
+                    }
+                    if (att.file_name.len > 0) {
+                        try out.appendSlice(allocator, " (");
+                        try out.appendSlice(allocator, att.file_name);
+                        try out.append(allocator, ')');
+                    }
+                    try out.appendSlice(allocator, "]\n");
                 }
             },
             .document => {
                 if (att.path.len > 0) {
-                    try out.appendSlice(allocator, "[Прикреплённый файл: ");
-                    try out.appendSlice(allocator, att.path);
-                    try out.appendSlice(allocator, "]\n");
+                    if (att.from_reply and src_id != 0) {
+                        var lbl_buf: [96]u8 = undefined;
+                        const hdr = std.fmt.bufPrint(&lbl_buf, "[Прикреплённый файл из ответа #{d}", .{src_id}) catch "[Прикреплённый файл из ответа";
+                        try out.appendSlice(allocator, hdr);
+                        if (att.file_name.len > 0) {
+                            try out.appendSlice(allocator, " (");
+                            try out.appendSlice(allocator, att.file_name);
+                            try out.append(allocator, ')');
+                        }
+                        try out.appendSlice(allocator, ": ");
+                        try out.appendSlice(allocator, att.path);
+                        try out.appendSlice(allocator, "]\n");
+                    } else {
+                        try out.appendSlice(allocator, "[Прикреплённый файл: ");
+                        try out.appendSlice(allocator, att.path);
+                        try out.appendSlice(allocator, "]\n");
+                    }
+                } else if (att.download_failed) {
+                    var lbl_buf: [96]u8 = undefined;
+                    if (att.from_reply and src_id != 0) {
+                        const hdr = std.fmt.bufPrint(&lbl_buf, "[Не удалось скачать файл из ответа #{d}", .{src_id}) catch "[Не удалось скачать файл из ответа";
+                        try out.appendSlice(allocator, hdr);
+                    } else {
+                        try out.appendSlice(allocator, "[Не удалось скачать файл");
+                    }
+                    if (att.file_name.len > 0) {
+                        try out.appendSlice(allocator, " (");
+                        try out.appendSlice(allocator, att.file_name);
+                        try out.append(allocator, ')');
+                    }
+                    try out.appendSlice(allocator, " — возможно, файл превышает лимит Telegram Bot API 20 МБ]\n");
                 }
             },
         }
@@ -561,6 +656,7 @@ pub const ProjectRuntime = struct {
 
         var bot = try telegram.TelegramBot.init(allocator, io, proj_cfg.telegram, data_dir);
         errdefer bot.deinit();
+        try bot.setProjectName(proj_cfg.name);
 
         self.* = .{
             .allocator = allocator,
@@ -2454,4 +2550,58 @@ test "runTurnLoop drains batched pending_queue without use-after-free or leaks" 
     proj.runTurnLoop(st, first);
     try std.testing.expect(!st.busy);
     try std.testing.expectEqual(@as(usize, 0), st.pending_queue.items.len);
+}
+
+test "assemblePrompt forwards reply image documents, reply files, reply text, and download failures" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const cfg: types.ProjectConfig = .{
+        .name = "grp",
+        .inject_sender = false,
+    };
+
+    const atts = [_]types.Attachment{
+        .{
+            .kind = .image,
+            .path = "/tmp/attachments/grp/-100_397390_stats.png",
+            .file_name = "stats.png",
+            .from_reply = true,
+            .source_message_id = 397390,
+        },
+        .{
+            .kind = .document,
+            .path = "/tmp/attachments/grp/-100_397391_report.pdf",
+            .file_name = "report.pdf",
+            .from_reply = true,
+            .source_message_id = 397391,
+        },
+        .{
+            .kind = .document,
+            .path = "",
+            .file_name = "huge.zip",
+            .from_reply = true,
+            .source_message_id = 397392,
+            .download_failed = true,
+        },
+    };
+
+    var assembled = try assemblePrompt(alloc, io, cfg, .{}, .{
+        .chat_id = -100,
+        .reply_to_message_id = 397390,
+        .reply_to_sender = "Alice",
+        .reply_to_text = "Q4 numbers",
+        .chat_type = "supergroup",
+        .text = "Analyze these figures",
+        .attachments = &atts,
+    });
+    defer assembled.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), assembled.images.len);
+    try std.testing.expectEqualStrings("/tmp/attachments/grp/-100_397390_stats.png", assembled.images[0]);
+    try std.testing.expect(std.mem.indexOf(u8, assembled.prompt, "[Ответ на сообщение #397390 (Alice)]: Q4 numbers") != null);
+    try std.testing.expect(std.mem.indexOf(u8, assembled.prompt, "[Изображение из ответа #397390 (stats.png): /tmp/attachments/grp/-100_397390_stats.png]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, assembled.prompt, "[Прикреплённый файл из ответа #397391 (report.pdf): /tmp/attachments/grp/-100_397391_report.pdf]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, assembled.prompt, "[Не удалось скачать файл из ответа #397392 (huge.zip)") != null);
+    try std.testing.expect(std.mem.endsWith(u8, assembled.prompt, "Analyze these figures"));
 }

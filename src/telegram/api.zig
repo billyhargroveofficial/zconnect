@@ -76,9 +76,25 @@ pub const TgReplyInfo = struct {
     from_id: i64 = 0,
     from_is_bot: bool = false,
     from_username: []const u8 = "",
+    from_name: []const u8 = "",
+    text: []const u8 = "",
+    caption: []const u8 = "",
+    photo_file_id: []const u8 = "",
+    voice: ?TgAudioAttachment = null,
+    video_note: ?TgAudioAttachment = null,
+    audio: ?TgAudioAttachment = null,
+    document: ?TgDocumentAttachment = null,
+    sticker_emoji: []const u8 = "",
     has_voice: bool = false,
     has_video_note: bool = false,
     date: i64 = 0,
+
+    pub fn effectiveText(self: TgReplyInfo) []const u8 {
+        if (self.text.len > 0) return self.text;
+        if (self.caption.len > 0) return self.caption;
+        if (self.sticker_emoji.len > 0) return self.sticker_emoji;
+        return "";
+    }
 };
 
 pub const TgAudioAttachment = struct {
@@ -749,6 +765,92 @@ fn parseUserObj(arena: Allocator, obj: std.json.ObjectMap) Allocator.Error!TgUse
     };
 }
 
+fn parsePhotoFileId(arena: Allocator, obj: std.json.ObjectMap) Allocator.Error![]const u8 {
+    if (obj.get("photo")) |photo_val| {
+        if (photo_val == .array and photo_val.array.items.len > 0) {
+            const last = photo_val.array.items[photo_val.array.items.len - 1];
+            if (last == .object) {
+                return try arena.dupe(u8, jsonGetString(last.object, "file_id"));
+            }
+        }
+    }
+    return "";
+}
+
+fn parseVoiceAttachment(arena: Allocator, obj: std.json.ObjectMap) Allocator.Error!?TgAudioAttachment {
+    if (obj.get("voice")) |v_val| {
+        if (v_val == .object) {
+            const dur = jsonGetInt(v_val.object, "duration") orelse 0;
+            return .{
+                .file_id = try arena.dupe(u8, jsonGetString(v_val.object, "file_id")),
+                .mime_type = try arena.dupe(u8, jsonGetString(v_val.object, "mime_type")),
+                .duration_sec = if (dur >= 0) @intCast(dur) else 0,
+            };
+        }
+    }
+    return null;
+}
+
+fn parseVideoNoteAttachment(arena: Allocator, obj: std.json.ObjectMap) Allocator.Error!?TgAudioAttachment {
+    if (obj.get("video_note")) |vn_val| {
+        if (vn_val == .object) {
+            const dur = jsonGetInt(vn_val.object, "duration") orelse 0;
+            return .{
+                .file_id = try arena.dupe(u8, jsonGetString(vn_val.object, "file_id")),
+                .mime_type = "video/mp4",
+                .duration_sec = if (dur >= 0) @intCast(dur) else 0,
+            };
+        }
+    }
+    return null;
+}
+
+fn parseAudioAttachment(arena: Allocator, obj: std.json.ObjectMap) Allocator.Error!?TgAudioAttachment {
+    if (obj.get("audio")) |a_val| {
+        if (a_val == .object) {
+            const dur = jsonGetInt(a_val.object, "duration") orelse 0;
+            return .{
+                .file_id = try arena.dupe(u8, jsonGetString(a_val.object, "file_id")),
+                .mime_type = try arena.dupe(u8, jsonGetString(a_val.object, "mime_type")),
+                .file_name = try arena.dupe(u8, jsonGetString(a_val.object, "file_name")),
+                .duration_sec = if (dur >= 0) @intCast(dur) else 0,
+            };
+        }
+    }
+    return null;
+}
+
+fn parseDocumentAttachment(arena: Allocator, obj: std.json.ObjectMap) Allocator.Error!?TgDocumentAttachment {
+    if (obj.get("document")) |d_val| {
+        if (d_val == .object) {
+            return .{
+                .file_id = try arena.dupe(u8, jsonGetString(d_val.object, "file_id")),
+                .mime_type = try arena.dupe(u8, jsonGetString(d_val.object, "mime_type")),
+                .file_name = try arena.dupe(u8, jsonGetString(d_val.object, "file_name")),
+            };
+        }
+    }
+    return null;
+}
+
+fn parseStickerEmoji(arena: Allocator, obj: std.json.ObjectMap) Allocator.Error![]const u8 {
+    if (obj.get("sticker")) |s_val| {
+        if (s_val == .object) {
+            return try arena.dupe(u8, jsonGetString(s_val.object, "emoji"));
+        }
+    }
+    return "";
+}
+
+fn formatUserDisplayName(arena: Allocator, u: TgUser) Allocator.Error![]const u8 {
+    if (u.first_name.len > 0 and u.last_name.len > 0) {
+        return std.fmt.allocPrint(arena, "{s} {s}", .{ u.first_name, u.last_name });
+    }
+    if (u.first_name.len > 0) return arena.dupe(u8, u.first_name);
+    if (u.username.len > 0) return arena.dupe(u8, u.username);
+    return "";
+}
+
 fn parseMessageObj(arena: Allocator, obj: std.json.ObjectMap, is_edited: bool) Allocator.Error!TgMessage {
     var msg: TgMessage = .{
         .message_id = jsonGetInt(obj, "message_id") orelse 0,
@@ -780,17 +882,29 @@ fn parseMessageObj(arena: Allocator, obj: std.json.ObjectMap, is_edited: bool) A
     if (obj.get("reply_to_message")) |reply_val| {
         if (reply_val == .object) {
             const ro = reply_val.object;
+            const r_voice = try parseVoiceAttachment(arena, ro);
+            const r_video_note = try parseVideoNoteAttachment(arena, ro);
             var rinfo: TgReplyInfo = .{
                 .message_id = jsonGetInt(ro, "message_id") orelse 0,
-                .has_voice = ro.get("voice") != null,
-                .has_video_note = ro.get("video_note") != null,
+                .text = try arena.dupe(u8, jsonGetString(ro, "text")),
+                .caption = try arena.dupe(u8, jsonGetString(ro, "caption")),
+                .photo_file_id = try parsePhotoFileId(arena, ro),
+                .voice = r_voice,
+                .video_note = r_video_note,
+                .audio = try parseAudioAttachment(arena, ro),
+                .document = try parseDocumentAttachment(arena, ro),
+                .sticker_emoji = try parseStickerEmoji(arena, ro),
+                .has_voice = r_voice != null,
+                .has_video_note = r_video_note != null,
                 .date = jsonGetInt(ro, "date") orelse 0,
             };
             if (ro.get("from")) |rf| {
                 if (rf == .object) {
-                    rinfo.from_id = jsonGetInt(rf.object, "id") orelse 0;
-                    rinfo.from_is_bot = jsonGetBool(rf.object, "is_bot");
-                    rinfo.from_username = try arena.dupe(u8, jsonGetString(rf.object, "username"));
+                    const ru = try parseUserObj(arena, rf.object);
+                    rinfo.from_id = ru.id;
+                    rinfo.from_is_bot = ru.is_bot;
+                    rinfo.from_username = ru.username;
+                    rinfo.from_name = try formatUserDisplayName(arena, ru);
                 }
             }
             msg.reply_to_message = rinfo;
@@ -816,65 +930,13 @@ fn parseMessageObj(arena: Allocator, obj: std.json.ObjectMap, is_edited: bool) A
         }
     }
 
-    // Photo: pick the largest (last) PhotoSize
-    if (obj.get("photo")) |photo_val| {
-        if (photo_val == .array and photo_val.array.items.len > 0) {
-            const last = photo_val.array.items[photo_val.array.items.len - 1];
-            if (last == .object) {
-                msg.photo_file_id = try arena.dupe(u8, jsonGetString(last.object, "file_id"));
-            }
-        }
-    }
-
-    if (obj.get("voice")) |v_val| {
-        if (v_val == .object) {
-            const dur = jsonGetInt(v_val.object, "duration") orelse 0;
-            msg.voice = .{
-                .file_id = try arena.dupe(u8, jsonGetString(v_val.object, "file_id")),
-                .mime_type = try arena.dupe(u8, jsonGetString(v_val.object, "mime_type")),
-                .duration_sec = if (dur >= 0) @intCast(dur) else 0,
-            };
-        }
-    }
-
-    if (obj.get("video_note")) |vn_val| {
-        if (vn_val == .object) {
-            const dur = jsonGetInt(vn_val.object, "duration") orelse 0;
-            msg.video_note = .{
-                .file_id = try arena.dupe(u8, jsonGetString(vn_val.object, "file_id")),
-                .mime_type = "video/mp4",
-                .duration_sec = if (dur >= 0) @intCast(dur) else 0,
-            };
-        }
-    }
-
-    if (obj.get("audio")) |a_val| {
-        if (a_val == .object) {
-            const dur = jsonGetInt(a_val.object, "duration") orelse 0;
-            msg.audio = .{
-                .file_id = try arena.dupe(u8, jsonGetString(a_val.object, "file_id")),
-                .mime_type = try arena.dupe(u8, jsonGetString(a_val.object, "mime_type")),
-                .file_name = try arena.dupe(u8, jsonGetString(a_val.object, "file_name")),
-                .duration_sec = if (dur >= 0) @intCast(dur) else 0,
-            };
-        }
-    }
-
-    if (obj.get("document")) |d_val| {
-        if (d_val == .object) {
-            msg.document = .{
-                .file_id = try arena.dupe(u8, jsonGetString(d_val.object, "file_id")),
-                .mime_type = try arena.dupe(u8, jsonGetString(d_val.object, "mime_type")),
-                .file_name = try arena.dupe(u8, jsonGetString(d_val.object, "file_name")),
-            };
-        }
-    }
-
-    if (obj.get("sticker")) |s_val| {
-        if (s_val == .object) {
-            msg.sticker_emoji = try arena.dupe(u8, jsonGetString(s_val.object, "emoji"));
-        }
-    }
+    // Photo, voice, video_note, audio, document, sticker, poll
+    msg.photo_file_id = try parsePhotoFileId(arena, obj);
+    msg.voice = try parseVoiceAttachment(arena, obj);
+    msg.video_note = try parseVideoNoteAttachment(arena, obj);
+    msg.audio = try parseAudioAttachment(arena, obj);
+    msg.document = try parseDocumentAttachment(arena, obj);
+    msg.sticker_emoji = try parseStickerEmoji(arena, obj);
 
     if (obj.get("poll")) |p_val| {
         if (p_val == .object) {
@@ -2506,4 +2568,75 @@ test "Bot API 10.1/10.4/10.5 rich message, rich draft, and widget JSON serialize
     try std.testing.expect(std.mem.indexOf(u8, widget_body, "\"html\":\"<div>ok</div>\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, widget_body, "\"width\":400,\"height\":240") != null);
     try std.testing.expect(std.mem.indexOf(u8, widget_body, "\"allow_queries\":true") != null);
+}
+
+test "parseUpdatesResponse parses reply_to_message attachments (document, photo, voice, audio, caption)" {
+    const alloc = std.testing.allocator;
+    const sample =
+        \\{
+        \\  "ok": true,
+        \\  "result": [
+        \\    {
+        \\      "update_id": 2001,
+        \\      "message": {
+        \\        "message_id": 397395,
+        \\        "date": 1797517000,
+        \\        "chat": {"id": -100123456, "type": "supergroup"},
+        \\        "from": {"id": 5001, "is_bot": false, "first_name": "Bob", "username": "bob"},
+        \\        "text": "@testbot explain these numbers",
+        \\        "reply_to_message": {
+        \\          "message_id": 397390,
+        \\          "date": 1797516900,
+        \\          "from": {"id": 5002, "is_bot": false, "first_name": "Alice", "last_name": "M", "username": "alice"},
+        \\          "caption": "Q4 figures",
+        \\          "document": {
+        \\            "file_id": "DOC_IMG_1",
+        \\            "file_name": "stats.png",
+        \\            "mime_type": "image/png"
+        \\          }
+        \\        }
+        \\      }
+        \\    },
+        \\    {
+        \\      "update_id": 2002,
+        \\      "message": {
+        \\        "message_id": 397396,
+        \\        "date": 1797517010,
+        \\        "chat": {"id": -100123456, "type": "supergroup"},
+        \\        "from": {"id": 5001, "is_bot": false, "first_name": "Bob"},
+        \\        "text": "@testbot summarize",
+        \\        "reply_to_message": {
+        \\          "message_id": 397391,
+        \\          "date": 1797516910,
+        \\          "from": {"id": 5003, "is_bot": false, "first_name": "Carol"},
+        \\          "photo": [
+        \\            {"file_id": "R_SMALL", "width": 90, "height": 90},
+        \\            {"file_id": "R_BIG", "width": 1280, "height": 720}
+        \\          ],
+        \\          "voice": {"file_id": "R_VOICE", "mime_type": "audio/ogg", "duration": 9}
+        \\        }
+        \\      }
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    var res = try parseUpdatesResponse(alloc, sample);
+    defer res.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), res.updates.len);
+
+    const r1 = res.updates[0].message.?.reply_to_message.?;
+    try std.testing.expectEqual(@as(i64, 397390), r1.message_id);
+    try std.testing.expectEqualStrings("Alice M", r1.from_name);
+    try std.testing.expectEqualStrings("Q4 figures", r1.effectiveText());
+    try std.testing.expectEqualStrings("DOC_IMG_1", r1.document.?.file_id);
+    try std.testing.expectEqualStrings("stats.png", r1.document.?.file_name);
+    try std.testing.expectEqualStrings("image/png", r1.document.?.mime_type);
+
+    const r2 = res.updates[1].message.?.reply_to_message.?;
+    try std.testing.expectEqualStrings("R_BIG", r2.photo_file_id);
+    try std.testing.expect(r2.has_voice);
+    try std.testing.expectEqualStrings("R_VOICE", r2.voice.?.file_id);
+    try std.testing.expectEqual(@as(u32, 9), r2.voice.?.duration_sec);
 }
