@@ -1054,8 +1054,8 @@ pub const ProjectRuntime = struct {
     fn runTurnLoop(self: *ProjectRuntime, state: *SessionRuntime, first_item: QueuedItem) void {
         var current = first_item;
         while (true) {
-            defer current.deinit(self.allocator);
             self.executeSingleTurn(state, &current);
+            current.deinit(self.allocator);
 
             // Drain any batched messages queued while this turn was active.
             state.mutex.lockUncancelable(self.io);
@@ -2401,4 +2401,57 @@ test "keep_alive_sessions exempts pinned sessions from both LRU eviction and idl
     try std.testing.expect(st_guest.agent_session == null);
     try std.testing.expect(st_wife.agent_session != null);
     try std.testing.expect(st_wife.agent_session.?.isAlive());
+}
+
+test "runTurnLoop drains batched pending_queue without use-after-free or leaks" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const abs_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(abs_dir);
+
+    // Mock codex script printing one simple JSONL result line per turn
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mock-codex.sh",
+        .data = "#!/bin/sh\necho '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"NO_REPLY\"}}'\n",
+    });
+    const script_path = try std.fs.path.join(alloc, &.{ abs_dir, "mock-codex.sh" });
+    defer alloc.free(script_path);
+    const args = [_][]const u8{script_path};
+
+    const projects = [_]types.ProjectConfig{
+        .{
+            .name = "batchtest",
+            .batch_queued = true,
+            .agent = .{
+                .kind = .codex,
+                .cmd = "/bin/sh",
+                .args = &args,
+                .work_dir = abs_dir,
+            },
+            .telegram = .{ .token = "" },
+        },
+    };
+
+    const engine = try Engine.init(alloc, io, .{
+        .data_dir = abs_dir,
+        .projects = &projects,
+    }, abs_dir);
+    defer engine.deinit();
+
+    const proj = engine.findProject("batchtest").?;
+    const st = try proj.getOrCreateSessionState("telegram:1:1");
+
+    // Pre-populate pending_queue to simulate a 2nd message arriving mid-turn
+    const first = try makeQueuedItem(alloc, "turn one", "turn one", &.{}, 0, null, true);
+    const queued = try makeQueuedItem(alloc, "turn two", "turn two", &.{}, 0, null, true);
+    try st.pending_queue.append(st.allocator, queued);
+    st.busy = true;
+
+    proj.runTurnLoop(st, first);
+    try std.testing.expect(!st.busy);
+    try std.testing.expectEqual(@as(usize, 0), st.pending_queue.items.len);
 }
